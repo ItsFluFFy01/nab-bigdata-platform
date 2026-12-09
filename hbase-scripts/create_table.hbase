@@ -1,0 +1,3 @@
+create 'nab_metrics', {NAME => 'm', VERSIONS => 1}
+describe 'nab_metrics'
+list
