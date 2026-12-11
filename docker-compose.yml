@@ -46,10 +46,32 @@ services:
     volumes:
       - ./flume/conf:/opt/flume-conf:ro
     networks: [nab-net]
+  hbase-thrift:
+    build: ./hbase
+    container_name: hbase-thrift-nab
+    command: ["hbase", "thrift", "start"]
+    depends_on: [hbase]
+    restart: on-failure
+    ports:
+      - "9090:9090"
+    networks: [nab-net]
+
+  zeppelin:
+    image: apache/zeppelin:0.11.1
+    container_name: zeppelin-nab
+    ports:
+      - "8090:8080"
+    environment:
+      ZEPPELIN_NOTEBOOK_DIR: /notebook
+    volumes:
+      - ./zeppelin/notebook:/notebook
+    depends_on: [hbase-thrift]
+    networks: [nab-net]
 volumes:
   hbase-data:
 
 networks:
   nab-net:
+
 
 
