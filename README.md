@@ -1,83 +1,36 @@
-# Projet NAB : détection d'anomalies en temps réel (Kafka, Flume, HBase, Spark, Zeppelin)
+# Détection d'anomalies en temps réel sur des métriques de serveurs (NAB)
 
-Partie A (ingestion, stockage, visualisation) : Misbah Lamyae.
-Partie B (Spark ML, Spark Streaming) : binôme.
+Projet Big Data Avancée n°10 : architecture streaming Kafka, Flume, HBase, Spark Streaming, Spark ML et Zeppelin.
+Ce dépôt contient la partie ingestion, stockage et visualisation. Le machine learning et le streaming Spark sont dans la partie B.
 
-## 1. Architecture
-
-```
-NAB (CSV) -> producteur.py -> Kafka (topic metrics_nab) -+-> Flume -> HBase (table nab_metrics)  [historique]
-                                                         +-> Spark Streaming (partie B)           [temps réel]
-                                                                      |
-                                                           HBase (table nab_predictions)
-                                                                      |
-                                                                  Zeppelin
-```
-
-| Brique | Version | Conteneur | Accès depuis une machine | Accès depuis un conteneur |
-|---|---|---|---|---|
-| Kafka (KRaft) | 3.7.0 | kafka-nab | localhost:29092 | kafka:9092 |
-| HBase (standalone) | 2.5.5 | hbase | http://localhost:16010 (UI) | hbase:2181 (ZooKeeper) |
-| Flume | 1.11.0 (sink hbase2) | flume-nab | | |
-| Kafka UI | latest | kafka-ui-nab | http://localhost:8085 | |
-
-Tous les conteneurs sont sur le réseau Docker `nab-net`. Pour que Spark (partie B) joigne Kafka et HBase, son conteneur doit rejoindre ce réseau (nom réel du réseau : `docker network ls`, probablement `projet-nab_nab-net`).
-
-## 2. Données
-
-- 10 séries CPU de NAB (realAWSCloudwatch et realKnownCause), une par "serveur".
-- Entraînement / historique (8 séries, 46 274 points) : ec2_cpu_utilization_24ae8d, 5f5533, 77c1ca, 825cc2, ac20cd, rds_cpu_utilization_cc0c53, e47b3b, cpu_utilization_asg_misconfiguration.
-- Réservées au streaming (2 séries, 8 064 points, jamais vues à l'entraînement) : ec2_cpu_utilization_fe7f93, 53ea38.
-- Environ 10 % des points ont label = 1 (fenêtres d'anomalies de combined_windows.json).
-
-## 3. Contrat des messages Kafka
-
-Topic `metrics_nab`, 1 partition (ordre des points garanti), un message JSON par point, clé Kafka = series_id.
-
-```json
-{"rowkey": "ec2_cpu_utilization_24ae8d#2014-02-14 14:30:00", "series_id": "ec2_cpu_utilization_24ae8d", "timestamp": "2014-02-14 14:30:00", "value": 0.132, "label": 0}
-```
-
-- `rowkey` sert uniquement à Flume : à ignorer côté Spark.
-- `label` (0/1) sert à l'évaluation. Il ne doit jamais être utilisé comme feature.
-- `timestamp` au format `yyyy-MM-dd HH:mm:ss`.
-
-## 4. HBase : table de l'historique
-
-- Table `nab_metrics`, une seule column family `m`, VERSIONS = 1.
-- Colonnes `m:value` et `m:label`.
-- Clé de ligne : `series_id#timestamp` (ex. `ec2_cpu_utilization_24ae8d#2014-02-14 14:30:00`).
-  Les lignes sont triées par clé, donc toute une série est contiguë et chronologique.
-- **Toutes les valeurs sont stockées en texte** (octets d'une chaîne) : `"0.132"`, `"0"`. Il faut convertir : `value` en double, `label` en int.
-- L'écriture est idempotente : renvoyer un point écrase la ligne existante.
-
-Lecture rapide d'une série dans le shell HBase :
+## Architecture
 
 ```
-scan 'nab_metrics', {STARTROW => 'ec2_cpu_utilization_24ae8d#', STOPROW => 'ec2_cpu_utilization_24ae8d#~'}
+NAB (CSV) → producteur.py → Kafka (metrics_nab) ─┬→ Flume → HBase (nab_metrics)        historique
+                                                 └→ Spark Streaming (partie B)
+                                                         │
+                          Kafka (predictions_nab) ←──────┘
+                                  └→ Flume → HBase (nab_predictions) → Zeppelin
 ```
 
-## 5. Où écrire les prédictions (proposition à valider)
+Le simulateur rejoue de vraies séries CPU du dataset NAB, ligne par ligne. Flume archive tout ce qui passe dans Kafka, et Zeppelin lit HBase pour afficher l'historique et les prédictions.
 
-Table `nab_predictions`, famille `p`, **même clé de ligne que nab_metrics**, colonnes :
+## Contenu
 
-- `p:score` : score d'anomalie (double, en texte)
-- `p:prediction` : 0 ou 1 (en texte)
-- optionnel : `p:model` : nom du modèle retenu
+| Dossier | Rôle |
+|---|---|
+| `docker-compose.yml` | Kafka, HBase, Flume, Kafka UI, passerelle REST HBase, Zeppelin |
+| `hbase/` | image HBase 2.5.5 (mode standalone) |
+| `flume/` | image Flume 1.11 et configuration de l'agent (`conf/kafka-hbase.conf`) |
+| `simulateur/` | `producteur.py` (rejeu NAB) et `predictions_test.py` (bouchon de test) |
+| `hbase-scripts/` | création de la table |
+| `zeppelin/` | notebook à importer (`NAB_Supervision.json`) |
 
-Avantage : le réel et le prédit se rejoignent par simple jointure sur la clé. Création :
+## Installation
 
-```powershell
-"create 'nab_predictions', {NAME => 'p', VERSIONS => 1}" | docker exec -i hbase hbase shell -n
-```
+Il faut Docker Desktop (avec 6 Go de mémoire au moins) et Python 3.10 ou plus.
 
-Si une autre solution est préférée (table temporaire Spark, fichier), le dire à Lamyae : Zeppelin s'adaptera.
-
-## 6. Lancer l'infrastructure (PowerShell, depuis la racine du dépôt)
-
-Prérequis : Docker Desktop démarré, Python 3.
-
-1. Télécharger les deux archives (non versionnées, ~300 Mo) dans `hbase\` et `flume\` :
+**1. Télécharger les archives.** Elles ne sont pas dans le dépôt à cause de leur taille. Depuis la racine du projet (PowerShell) :
 
 ```powershell
 Invoke-WebRequest "https://archive.apache.org/dist/hbase/2.5.5/hbase-2.5.5-bin.tar.gz" -OutFile "hbase\hbase-2.5.5-bin.tar.gz"
@@ -86,41 +39,105 @@ Copy-Item hbase\hbase-2.5.5-bin.tar.gz flume\
 Copy-Item hbase\hbase-site.xml flume\
 ```
 
-2. Démarrer et créer le topic et la table :
+On télécharge depuis le PC et non dans le conteneur, car `archive.apache.org` n'est pas toujours accessible depuis Docker.
+
+**2. Démarrer les conteneurs.**
 
 ```powershell
 docker compose up -d --build
-docker exec kafka-nab /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --create --topic metrics_nab --partitions 1 --replication-factor 1
-Get-Content hbase-scripts\create_table.hbase | docker exec -i hbase hbase shell -n
+docker compose ps
 ```
 
-3. Récupérer les données NAB (CSV + fenêtres d'anomalies) : voir `simulateur\telecharger_donnees.ps1` si présent, sinon la liste des séries ci-dessus et https://github.com/numenta/NAB (dossiers data/ et labels/combined_windows.json) vers `simulateur\data\train`, `simulateur\data\stream` et `simulateur\data\combined_windows.json`.
+**3. Créer les tables HBase et les topics Kafka** (une seule fois, après le premier démarrage de HBase, environ 30 secondes) :
 
-4. Simulateur :
+```powershell
+Get-Content hbase-scripts\create_table.hbase | docker exec -i hbase hbase shell -n
+"create 'nab_predictions', {NAME => 'p', VERSIONS => 1}" | docker exec -i hbase hbase shell -n
+docker exec kafka-nab /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --create --topic metrics_nab --partitions 1 --replication-factor 1
+docker exec kafka-nab /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --create --topic predictions_nab --partitions 1 --replication-factor 1
+docker compose restart flume
+```
+
+**4. Télécharger les données NAB** dans `simulateur/data/` (les CSV et `combined_windows.json`). Les séries retenues sont des métriques CPU de serveurs :
+
+- entraînement : `ec2_cpu_utilization_24ae8d`, `5f5533`, `77c1ca`, `825cc2`, `ac20cd`, `rds_cpu_utilization_cc0c53`, `e47b3b`, `cpu_utilization_asg_misconfiguration` (dans `data/train/`)
+- streaming : `ec2_cpu_utilization_fe7f93`, `53ea38` (dans `data/stream/`)
+
+Source : <https://github.com/numenta/NAB> (dossiers `data/realAWSCloudwatch`, `data/realKnownCause`, et `labels/combined_windows.json`).
+
+**5. Charger l'historique.**
 
 ```powershell
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
 pip install -r simulateur\requirements.txt
 cd simulateur
-python -W ignore producteur.py --mode train --delay 0          # historique : 46 274 messages, ~3 400 msg/s
-python -W ignore producteur.py --mode stream --delay 0.1       # streaming : 2 séries réservées
+python -W ignore producteur.py --mode train --delay 0
+cd ..
+"count 'nab_metrics'" | docker exec -i hbase hbase shell -n
 ```
 
-Options : `--mode train|stream|all`, `--delay` (secondes entre deux points, 0 = rapide), `--limit N` (N points par série).
+Résultat attendu : 46 274 lignes dans HBase, avec un débit d'environ 3 400 messages par seconde côté producteur.
 
-5. Vérifier :
+## Interfaces
+
+| Outil | Adresse |
+|---|---|
+| Kafka UI | <http://localhost:8085> |
+| HBase (état du cluster) | <http://localhost:16010> |
+| Zeppelin | <http://localhost:8888> (Import note, fichier `zeppelin/NAB_Supervision.json`) |
+
+## Contrat avec la partie B
+
+**Message d'entrée** (topic `metrics_nab`, broker `kafka:9092` dans le réseau Docker `projet-nab_nab-net`, ou `localhost:29092` depuis la machine) :
+
+```json
+{"rowkey": "ec2_cpu_utilization_24ae8d#2014-02-14 14:30:00", "series_id": "ec2_cpu_utilization_24ae8d", "timestamp": "2014-02-14 14:30:00", "value": 0.132, "label": 0}
+```
+
+`label` vaut 1 quand le point est dans une fenêtre d'anomalie NAB. Il sert à l'évaluation, jamais comme variable explicative.
+
+**Historique HBase** : table `nab_metrics`, famille `m`, colonnes `m:value` et `m:label`, clé de ligne `series_id#timestamp`. HBase stocke tout en texte : convertir `value` en double et `label` en entier. Les séries `fe7f93` et `53ea38` sont réservées au streaming, il faut les exclure de l'entraînement car elles finissent aussi dans la table.
+
+**Prédictions** (topic `predictions_nab`) : un message JSON par point, avec les champs `rowkey` (recopié de l'entrée), `value`, `label`, `prediction` (0 ou 1) et `score` (un seul nombre). L'ordre des champs est libre. Il faut les cinq, sinon Flume ignore le message sans erreur. Exemple d'écriture depuis Spark :
+
+```python
+from pyspark.sql.functions import to_json, struct, col
+(pred.select(col("series_id").alias("key"),
+             to_json(struct("rowkey", "series_id", "timestamp", "value", "label", "prediction", "score")).alias("value"))
+     .writeStream.format("kafka")
+     .option("kafka.bootstrap.servers", "kafka:9092")
+     .option("topic", "predictions_nab")
+     .option("checkpointLocation", "/tmp/chk_pred")
+     .start())
+```
+
+Flume les écrit dans la table `nab_predictions` (famille `p`), que Zeppelin affiche : précision, rappel, F1, courbes et alertes.
+
+## Tester l'affichage sans le modèle
+
+`predictions_test.py` publie de fausses prédictions (une règle simple sur la moyenne glissante). C'est uniquement pour vérifier la chaîne d'affichage : ce n'est pas le modèle du projet. Avant de brancher les vraies prédictions, vider la table :
 
 ```powershell
-"count 'nab_metrics', CACHE => 1000" | docker exec -i hbase hbase shell -n     # attendu : 46274 après --mode train
+cd simulateur
+python -W ignore predictions_test.py --delay 0
+cd ..
+"truncate 'nab_predictions'" | docker exec -i hbase hbase shell -n
 ```
 
-## 7. Pièges connus
+## Démonstration
 
-- Un conteneur `kafka` d'un autre projet peut exister : ici le conteneur s'appelle `kafka-nab` pour éviter le conflit.
-- HBase standalone : ZooKeeper n'écoutait qu'en local, d'où le relais `socat` dans `hbase/Dockerfile`. Ne pas le retirer.
-- Flume : la JVM est lancée avec `-Xmx1g` (20 Mo par défaut provoquent un OutOfMemoryError).
-- Flume : le sérialiseur Regex exige que la première colonne s'appelle `ROW_KEY`.
-- Le channel Flume est en mémoire : des messages en transit sont perdus en cas de crash (compromis débit / durabilité).
-- Docker Hub est parfois instable : relancer le build si `i/o timeout`.
-- Après un `docker compose up --build`, attendre ~40 s que HBase soit prêt avant de tester.
+Rejouer les séries de streaming à vitesse lente pour que les alertes apparaissent en direct :
+
+```powershell
+cd simulateur
+python -W ignore producteur.py --mode stream --delay 0.1
+```
+
+## Problèmes rencontrés
+
+- **HBase ne démarre pas dans Docker** : le ZooKeeper intégré n'écoute que sur `localhost`. Le `Dockerfile` ajoute un relais `socat` qui expose le port 2181 sur l'adresse du conteneur.
+- **Flume plante avec `OutOfMemoryError`** : Flume réserve 20 Mo par défaut. L'agent est lancé avec `-Xms256m -Xmx1g`.
+- **Flume supprime le sink HBase au démarrage** : avec le sérialiseur regex, la colonne de la clé de ligne doit s'appeler exactement `ROW_KEY`.
+- **Conflit de nom de conteneur** : un ancien conteneur `kafka` existait déjà, celui du projet s'appelle donc `kafka-nab`.
+- **Channel Flume en mémoire** : rapide mais non durable, les messages en transit sont perdus si l'agent s'arrête.
