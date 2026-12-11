@@ -1,34 +1,8 @@
-
-# Environnements Python
 .venv/
-venv/
 __pycache__/
-*.py[cod]
-
-# Secrets et configuration locale
-.env
-.env.*
-!.env.example
-
-# Logs
-*.log
-logs/
-
-# Données générées
-data/generated/
-data/output/
-
-# Fichiers temporaires
-*.tmp
-*.bak
-.DS_Store
-Thumbs.db
-
-# Archives volumineuses
-*.tar
+*.pyc
+simulateur/data/
 *.tar.gz
-*.zip
-
-# Volumes Docker locaux
-docker-data/
-volumes/
+hbase-log.txt
+.idea/
+.vscode/
