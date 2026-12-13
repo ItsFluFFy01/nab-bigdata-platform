@@ -29,7 +29,7 @@ SMD (TXT, 38 métriques)   ──► producteur_smd.py ──► Kafka (metrics_
 | `flume/` | Image Flume 1.11 et configuration de l'agent (`conf/kafka-hbase.conf` pour NAB & SMD) |
 | `hbase-scripts/` | Script idempotent de création des 4 tables HBase (`create_table.hbase`) |
 | `simulateur/` | `producteur.py` (NAB), `producteur_smd.py` (SMD), `download_smd.py`, et bouchons `predictions_test*.py` |
-| `zeppelin/` | Notebook à importer (`NAB_Supervision.json`) |
+| `zeppelin/` | Notebooks à importer (`NAB_Supervision.json` et `SMD_Supervision.json`) |
 | `app_streamlit.py` | Interface Streamlit de pilotage (NAB / SMD) et lecture HBase en direct |
 
 ---
@@ -131,7 +131,7 @@ streamlit run app_streamlit.py
 | **Kafka UI** (topics, partitions, messages) | <http://localhost:8085> |
 | **HBase Master** (état du cluster) | <http://localhost:16010> |
 | **HBase REST** (API lue par Streamlit / Zeppelin) | <http://localhost:8086> |
-| **Zeppelin** (importer `zeppelin/NAB_Supervision.json`) | <http://localhost:8888> |
+| **Zeppelin** (importer `zeppelin/NAB_Supervision.json` et `zeppelin/SMD_Supervision.json`) | <http://localhost:8888> |
 
 ---
 

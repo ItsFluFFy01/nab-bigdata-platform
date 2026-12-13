@@ -1,0 +1,145 @@
+{
+  "paragraphs": [
+    {
+      "text": "%md\n# Supervision des anomalies sur métriques de serveurs (SMD)\n\nCe tableau de bord lit **HBase** (`smd_metrics` et `smd_predictions`) via la passerelle REST (`http://hbase-rest:8080`) et présente :\n\n1. **Vue d'ensemble et statistiques** de la machine sélectionnée (28 serveurs disponibles) ;\n2. **Courbes temporelles multivariées** (`m0` à `m3`) avec mise en évidence des anomalies ;\n3. **Profil des 10 premières métriques** (`m0` à `m9` : moyenne et dispersion) ;\n4. **Suivi des prédictions temps réel** (`smd_predictions` : score, alertes, Précision, Rappel, F1).\n",
+      "user": "anonymous",
+      "config": {
+        "colWidth": 12,
+        "editorMode": "ace/mode/markdown",
+        "editorHide": true,
+        "fontSize": 9,
+        "enabled": true
+      },
+      "settings": { "params": {}, "forms": {} },
+      "apps": [],
+      "jobName": "paragraph_smd_001",
+      "id": "paragraph_smd_001",
+      "status": "READY"
+    },
+    {
+      "text": "%python\nimport base64, json, urllib.request, urllib.error\nfrom urllib.parse import urlparse\nimport pandas as pd\nimport matplotlib\nmatplotlib.use(\"Agg\")\nimport matplotlib.pyplot as plt\n\nHBASE_REST    = \"http://hbase-rest:8080\"\nTABLE_METRICS = \"smd_metrics\"\nTABLE_PREDS   = \"smd_predictions\"\nMACHINES      = ([f\"machine-1-{i}\" for i in range(1, 9)] +\n                 [f\"machine-2-{i}\" for i in range(1, 10)] +\n                 [f\"machine-3-{i}\" for i in range(1, 12)])\nMETRIQUES_VUE = [\"m0\", \"m1\", \"m2\", \"m3\"]\nMETRIQUES_10  = [f\"m{i}\" for i in range(10)]\n\nCOULEURS = [\"#1b365d\", \"#2b6cb0\", \"#2f855a\", \"#805ad5\"]\nROUGE, ORANGE = \"#d9534f\", \"#ed8936\"\n\ndef _b64(s):   return base64.b64encode(s.encode()).decode()\ndef _unb64(s): return base64.b64decode(s).decode()\n\ndef hbase_scan(table, columns, start=None, stop=None, batch=2000, max_rows=10000):\n    attrs = ' batch=\"%d\"' % batch\n    if start: attrs += ' startRow=\"%s\"' % _b64(start)\n    if stop:  attrs += ' endRow=\"%s\"' % _b64(stop)\n    body = \"<Scanner%s>%s</Scanner>\" % (attrs, \"\".join(\"<column>%s</column>\" % _b64(c) for c in columns))\n    req = urllib.request.Request(\"%s/%s/scanner\" % (HBASE_REST, table), data=body.encode(),\n                                 method=\"PUT\", headers={\"Content-Type\": \"text/xml\"})\n    with urllib.request.urlopen(req, timeout=60) as r:\n        scanner = urlparse(r.headers[\"Location\"]).path\n    rows = {}\n    try:\n        while len(rows) < max_rows:\n            req = urllib.request.Request(HBASE_REST + scanner, headers={\"Accept\": \"application/json\"})\n            with urllib.request.urlopen(req, timeout=120) as r:\n                if r.status == 204:\n                    break\n                data = json.loads(r.read())\n            for row in data.get(\"Row\", []):\n                rec = rows.setdefault(_unb64(row[\"key\"]), {})\n                for c in row[\"Cell\"]:\n                    rec[_unb64(c[\"column\"])] = _unb64(c[\"$\"])\n                if len(rows) >= max_rows:\n                    break\n    finally:\n        try:\n            urllib.request.urlopen(urllib.request.Request(HBASE_REST + scanner, method=\"DELETE\"), timeout=10)\n        except Exception:\n            pass\n    if not rows:\n        return pd.DataFrame()\n    df = pd.DataFrame.from_dict(rows, orient=\"index\")\n    df.index.name = \"rowkey\"\n    return df.reset_index()\n\ndef charger_smd(machine, metriques=METRIQUES_10, max_rows=10000):\n    cols = [\"m:\" + m for m in metriques] + [\"m:label\"]\n    df = hbase_scan(TABLE_METRICS, cols, start=machine + \"#\", stop=machine + \"$\", max_rows=max_rows)\n    if df.empty:\n        return df\n    cle = df[\"rowkey\"].str.split(\"#\", n=1, expand=True)\n    df[\"machine\"] = cle[0]\n    df[\"step\"] = cle[1].astype(int)\n    for m in metriques:\n        if \"m:\" + m in df:\n            df[m] = df[\"m:\" + m].astype(float)\n    df[\"label\"] = df[\"m:label\"].astype(float).astype(int) if \"m:label\" in df else 0\n    return df.sort_values(\"step\").reset_index(drop=True)\n\ndef charger_predictions_smd(machine, max_rows=10000):\n    try:\n        df = hbase_scan(TABLE_PREDS, [\"p:label\", \"p:prediction\", \"p:score\"],\n                        start=machine + \"#\", stop=machine + \"$\", max_rows=max_rows)\n    except urllib.error.HTTPError:\n        return pd.DataFrame()\n    if df.empty:\n        return df\n    cle = df[\"rowkey\"].str.split(\"#\", n=1, expand=True)\n    df[\"step\"] = cle[1].astype(int)\n    df[\"label\"] = df[\"p:label\"].astype(float).astype(int)\n    df[\"prediction\"] = df[\"p:prediction\"].astype(float).astype(int)\n    df[\"score\"] = df[\"p:score\"].astype(float) if \"p:score\" in df else float(\"nan\")\n    return df.sort_values(\"step\").reset_index(drop=True)\n\ndef style_ax(ax):\n    ax.spines[\"top\"].set_visible(False)\n    ax.spines[\"right\"].set_visible(False)\n    ax.grid(True, linestyle=\"--\", alpha=0.25)\n\ndef montrer():\n    z.show(plt)\n    plt.close(\"all\")\n\nprint(\"Connecté à HBase REST :\", HBASE_REST)\n",
+      "user": "anonymous",
+      "config": {
+        "colWidth": 12,
+        "editorMode": "ace/mode/python",
+        "editorHide": false,
+        "fontSize": 9,
+        "enabled": true
+      },
+      "settings": { "params": {}, "forms": {} },
+      "apps": [],
+      "jobName": "paragraph_smd_002",
+      "id": "paragraph_smd_002",
+      "status": "READY"
+    },
+    {
+      "text": "%md\n## 1. Historique SMD ingéré dans HBase\nSélectionnez une machine ci-dessous pour inspecter ses statistiques et ses courbes.\n",
+      "user": "anonymous",
+      "config": {
+        "colWidth": 12,
+        "editorMode": "ace/mode/markdown",
+        "editorHide": true,
+        "fontSize": 9,
+        "enabled": true
+      },
+      "settings": { "params": {}, "forms": {} },
+      "apps": [],
+      "jobName": "paragraph_smd_003",
+      "id": "paragraph_smd_003",
+      "status": "READY"
+    },
+    {
+      "text": "%python\nmachine = z.select(\"Machine\", [(m, m) for m in MACHINES], \"machine-1-1\")\ndf = charger_smd(machine, METRIQUES_10, max_rows=10000)\n\nif df.empty:\n    print(f\"Aucune donnée trouvée dans '{TABLE_METRICS}' pour {machine}.\")\nelse:\n    nb_anom = int(df[\"label\"].sum())\n    pct_anom = 100.0 * nb_anom / len(df)\n    print(f\"{machine} | {len(df):,} points chargés (steps {df['step'].min()} → {df['step'].max()}) | {nb_anom} anomalies ({pct_anom:.1f} %)\".replace(\",\", \" \"))\n    stats = [{\n        \"Métrique\": m,\n        \"Min\": round(float(df[m].min()), 4),\n        \"Moyenne\": round(float(df[m].mean()), 4),\n        \"Max\": round(float(df[m].max()), 4),\n        \"Écart-type\": round(float(df[m].std()), 4)\n    } for m in METRIQUES_10 if m in df]\n    z.show(pd.DataFrame(stats))\n",
+      "user": "anonymous",
+      "config": {
+        "colWidth": 12,
+        "editorMode": "ace/mode/python",
+        "editorHide": false,
+        "fontSize": 9,
+        "enabled": true
+      },
+      "settings": { "params": { "Machine": "machine-1-1" }, "forms": {} },
+      "apps": [],
+      "jobName": "paragraph_smd_004",
+      "id": "paragraph_smd_004",
+      "status": "READY"
+    },
+    {
+      "text": "%python\nif not df.empty:\n    fig, axes = plt.subplots(2, 2, figsize=(11, 5.2), dpi=80, sharex=True)\n    anom = df[df[\"label\"] == 1]\n    for ax, m, col in zip(axes.flat, METRIQUES_VUE, COULEURS):\n        ax.plot(df[\"step\"], df[m], color=col, linewidth=1.0)\n        if not anom.empty:\n            ax.scatter(anom[\"step\"], anom[m], color=ROUGE, s=14, zorder=5, label=\"Anomalie (label=1)\")\n        ax.set_title(f\"Métrique {m}\", fontsize=10, fontweight=\"bold\")\n        ax.set_ylabel(\"Valeur normalisée\")\n        style_ax(ax)\n    axes[1, 0].set_xlabel(\"Pas de temps (step)\")\n    axes[1, 1].set_xlabel(\"Pas de temps (step)\")\n    fig.suptitle(f\"Évolution temporelle — {machine} ({TABLE_METRICS})\", fontsize=12, fontweight=\"bold\")\n    plt.tight_layout()\n    montrer()\n",
+      "user": "anonymous",
+      "config": {
+        "colWidth": 12,
+        "editorMode": "ace/mode/python",
+        "editorHide": false,
+        "fontSize": 9,
+        "enabled": true
+      },
+      "settings": { "params": {}, "forms": {} },
+      "apps": [],
+      "jobName": "paragraph_smd_004b",
+      "id": "paragraph_smd_004b",
+      "status": "READY"
+    },
+    {
+      "text": "%python\nif not df.empty:\n    cols_ok = [m for m in METRIQUES_10 if m in df]\n    moy = [df[m].mean() for m in cols_ok]\n    std = [df[m].std() for m in cols_ok]\n    fig, ax = plt.subplots(figsize=(10.5, 3.2), dpi=80)\n    ax.bar(cols_ok, moy, yerr=std, capsize=4, color=\"#2b6cb0\", alpha=0.85, edgecolor=\"#1b365d\")\n    ax.set_title(f\"Profil moyen et dispersion des métriques m0..m9 — {machine}\", fontsize=11, fontweight=\"bold\")\n    ax.set_ylabel(\"Moyenne ± Écart-type\")\n    style_ax(ax)\n    plt.tight_layout()\n    montrer()\n",
+      "user": "anonymous",
+      "config": {
+        "colWidth": 12,
+        "editorMode": "ace/mode/python",
+        "editorHide": false,
+        "fontSize": 9,
+        "enabled": true
+      },
+      "settings": { "params": {}, "forms": {} },
+      "apps": [],
+      "jobName": "paragraph_smd_004c",
+      "id": "paragraph_smd_004c",
+      "status": "READY"
+    },
+    {
+      "text": "%md\n## 2. Résultats du modèle en temps réel (`smd_predictions`)\n",
+      "user": "anonymous",
+      "config": {
+        "colWidth": 12,
+        "editorMode": "ace/mode/markdown",
+        "editorHide": true,
+        "fontSize": 9,
+        "enabled": true
+      },
+      "settings": { "params": {}, "forms": {} },
+      "apps": [],
+      "jobName": "paragraph_smd_005",
+      "id": "paragraph_smd_005",
+      "status": "READY"
+    },
+    {
+      "text": "%python\ndf_p = charger_predictions_smd(machine, max_rows=10000)\nif df_p.empty:\n    print(\"Aucune prédiction trouvée dans 'smd_predictions' pour\", machine)\nelse:\n    tp = int(((df_p[\"label\"] == 1) & (df_p[\"prediction\"] == 1)).sum())\n    fp = int(((df_p[\"label\"] == 0) & (df_p[\"prediction\"] == 1)).sum())\n    fn = int(((df_p[\"label\"] == 1) & (df_p[\"prediction\"] == 0)).sum())\n    prec = tp / (tp + fp) if (tp + fp) else 0.0\n    rec  = tp / (tp + fn) if (tp + fn) else 0.0\n    f1   = 2 * prec * rec / (prec + rec) if (prec + rec) else 0.0\n    print(f\"{machine} | {len(df_p)} prédictions | Précision={prec:.3f} | Rappel={rec:.3f} | F1={f1:.3f} | Alertes={int(df_p['prediction'].sum())}\")\n\n    fig, ax = plt.subplots(figsize=(10.5, 3.0), dpi=80)\n    ax.plot(df_p[\"step\"], df_p[\"score\"], color=\"#1b365d\", linewidth=1.1, label=\"Score d'anomalie\")\n    alerts = df_p[df_p[\"prediction\"] == 1]\n    if not alerts.empty:\n        ax.scatter(alerts[\"step\"], alerts[\"score\"], color=ORANGE, s=24, zorder=5, label=\"Alerte prédite (pred=1)\")\n    reals = df_p[df_p[\"label\"] == 1]\n    if not reals.empty:\n        ax.scatter(reals[\"step\"], reals[\"score\"], color=ROUGE, s=18, marker=\"x\", zorder=6, label=\"Anomalie réelle (label=1)\")\n    ax.set_title(f\"Score et alertes prédites — {machine}\", fontsize=11, fontweight=\"bold\")\n    ax.set_xlabel(\"Pas de temps (step)\")\n    ax.set_ylabel(\"Score\")\n    style_ax(ax)\n    ax.legend()\n    plt.tight_layout()\n    montrer()\n",
+      "user": "anonymous",
+      "config": {
+        "colWidth": 12,
+        "editorMode": "ace/mode/python",
+        "editorHide": false,
+        "fontSize": 9,
+        "enabled": true
+      },
+      "settings": { "params": {}, "forms": {} },
+      "apps": [],
+      "jobName": "paragraph_smd_006",
+      "id": "paragraph_smd_006",
+      "status": "READY"
+    }
+  ],
+  "name": "SMD_Supervision",
+  "id": "SMD_SUPERVISION_NOTE",
+  "defaultInterpreterGroup": "python",
+  "version": "0.11.1",
+  "noteParams": {},
+  "noteForms": {},
+  "angularObjects": {},
+  "config": {
+    "isZeppelinNotebookCronEnable": false,
+    "looknfeel": "default",
+    "personalizedMode": "false"
+  },
+  "info": {}
+}
