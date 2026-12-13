@@ -1,36 +1,46 @@
-# Détection d'anomalies en temps réel sur des métriques de serveurs (NAB)
+# Détection d'anomalies en temps réel sur des métriques de serveurs (NAB & SMD)
 
-Projet Big Data Avancée n°10 : architecture streaming Kafka, Flume, HBase, Spark Streaming, Spark ML et Zeppelin.
-Ce dépôt contient la partie ingestion, stockage et visualisation. Le machine learning et le streaming Spark sont dans la partie B.
+Projet Big Data Avancée n°10 : architecture streaming **Kafka, Flume, HBase, Spark Streaming, Spark ML, Zeppelin et Streamlit**.  
+Ce dépôt contient la partie **Personne A** (ingestion, stockage, pilotage et visualisation). Le machine learning et le streaming Spark (**Personne B**) se branchent sur les topics Kafka et tables HBase décrits plus bas.
+
+---
 
 ## Architecture
 
 ```
-NAB (CSV) → producteur.py → Kafka (metrics_nab) ─┬→ Flume → HBase (nab_metrics)        historique
-                                                 └→ Spark Streaming (partie B)
-                                                         │
-                          Kafka (predictions_nab) ←──────┘
-                                  └→ Flume → HBase (nab_predictions) → Zeppelin
+NAB (CSV, 1 métrique CPU) ──► producteur.py     ──► Kafka (metrics_nab, 1 part.) ──┬──► Flume ──► HBase (nab_metrics)
+                                                                                     └──► Spark Streaming (B) ──► Kafka (predictions_nab) ──► Flume ──► HBase (nab_predictions)
+
+SMD (TXT, 38 métriques)   ──► producteur_smd.py ──► Kafka (metrics_smd, 4 part.) ──┬──► Flume ──► HBase (smd_metrics)
+                                                                                     └──► Spark Streaming (B) ──► Kafka (predictions_smd) ──► Flume ──► HBase (smd_predictions)
+
+• Streamlit (http://localhost:8501) : choix NAB / SMD, pilotage des simulateurs et visualisation HBase en direct (via HBase REST :8086)
+• Zeppelin  (http://localhost:8888) : notebook de supervision historique et prédictions NAB
 ```
 
-Le simulateur rejoue de vraies séries CPU du dataset NAB, ligne par ligne. Flume archive tout ce qui passe dans Kafka, et Zeppelin lit HBase pour afficher l'historique et les prédictions.
+---
 
-## Contenu
+## Contenu du dépôt
 
-| Dossier | Rôle |
+| Dossier / Fichier | Rôle |
 |---|---|
-| `docker-compose.yml` | Kafka, HBase, Flume, Kafka UI, passerelle REST HBase, Zeppelin |
-| `hbase/` | image HBase 2.5.5 (mode standalone) |
-| `flume/` | image Flume 1.11 et configuration de l'agent (`conf/kafka-hbase.conf`) |
-| `simulateur/` | `producteur.py` (rejeu NAB) et `predictions_test.py` (bouchon de test) |
-| `hbase-scripts/` | création de la table |
-| `zeppelin/` | notebook à importer (`NAB_Supervision.json`) |
+| `docker-compose.yml` | Kafka, HBase, Flume, Kafka UI, passerelle HBase REST (`8086`), Zeppelin |
+| `hbase/` | Image HBase 2.5.5 (mode standalone) |
+| `flume/` | Image Flume 1.11 et configuration de l'agent (`conf/kafka-hbase.conf` pour NAB & SMD) |
+| `hbase-scripts/` | Script idempotent de création des 4 tables HBase (`create_table.hbase`) |
+| `simulateur/` | `producteur.py` (NAB), `producteur_smd.py` (SMD), `download_smd.py`, et bouchons `predictions_test*.py` |
+| `zeppelin/` | Notebook à importer (`NAB_Supervision.json`) |
+| `app_streamlit.py` | Interface Streamlit de pilotage (NAB / SMD) et lecture HBase en direct |
 
-## Installation
+---
 
-Il faut Docker Desktop (avec 6 Go de mémoire au moins) et Python 3.10 ou plus.
+## Installation pas à pas (Windows / PowerShell)
 
-**1. Télécharger les archives.** Elles ne sont pas dans le dépôt à cause de leur taille. Depuis la racine du projet (PowerShell) :
+**Prérequis :** Docker Desktop démarré (avec au moins 6 Go de RAM) et Python 3.10+.
+
+### 1. Télécharger les archives HBase et Flume
+
+Elles ne sont pas versionnées dans Git à cause de leur taille. Depuis la racine du projet :
 
 ```powershell
 Invoke-WebRequest "https://archive.apache.org/dist/hbase/2.5.5/hbase-2.5.5-bin.tar.gz" -OutFile "hbase\hbase-2.5.5-bin.tar.gz"
@@ -39,67 +49,104 @@ Copy-Item hbase\hbase-2.5.5-bin.tar.gz flume\
 Copy-Item hbase\hbase-site.xml flume\
 ```
 
-On télécharge depuis le PC et non dans le conteneur, car `archive.apache.org` n'est pas toujours accessible depuis Docker.
-
-**2. Démarrer les conteneurs.**
+### 2. Démarrer les conteneurs Docker
 
 ```powershell
 docker compose up -d --build
 docker compose ps
 ```
 
-**3. Créer les tables HBase et les topics Kafka** (une seule fois, après le premier démarrage de HBase, environ 30 secondes) :
+Attendre ~30 secondes que HBase et Kafka soient prêts.
+
+### 3. Créer les 4 tables HBase et les 4 topics Kafka
+
+> **Important :** on arrête brièvement Flume pendant la création des topics pour éviter que Kafka n'auto-crée `metrics_smd` avec 1 seule partition au lieu de 4.
 
 ```powershell
+docker compose stop flume
+
+# Tables HBase : nab_metrics, nab_predictions, smd_metrics, smd_predictions
 Get-Content hbase-scripts\create_table.hbase | docker exec -i hbase hbase shell -n
-"create 'nab_predictions', {NAME => 'p', VERSIONS => 1}" | docker exec -i hbase hbase shell -n
-docker exec kafka-nab /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --create --topic metrics_nab --partitions 1 --replication-factor 1
-docker exec kafka-nab /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --create --topic predictions_nab --partitions 1 --replication-factor 1
-docker compose restart flume
+
+# Topics Kafka NAB (1 partition)
+docker exec kafka-nab /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --create --if-not-exists --topic metrics_nab --partitions 1 --replication-factor 1
+docker exec kafka-nab /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --create --if-not-exists --topic predictions_nab --partitions 1 --replication-factor 1
+
+# Topics Kafka SMD (4 partitions sur metrics_smd pour les 28 serveurs)
+docker exec kafka-nab /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --create --if-not-exists --topic metrics_smd --partitions 4 --replication-factor 1
+docker exec kafka-nab /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --create --if-not-exists --topic predictions_smd --partitions 1 --replication-factor 1
+
+docker compose start flume
 ```
 
-**4. Télécharger les données NAB** dans `simulateur/data/` (les CSV et `combined_windows.json`). Les séries retenues sont des métriques CPU de serveurs :
-
-- entraînement : `ec2_cpu_utilization_24ae8d`, `5f5533`, `77c1ca`, `825cc2`, `ac20cd`, `rds_cpu_utilization_cc0c53`, `e47b3b`, `cpu_utilization_asg_misconfiguration` (dans `data/train/`)
-- streaming : `ec2_cpu_utilization_fe7f93`, `53ea38` (dans `data/stream/`)
-
-Source : <https://github.com/numenta/NAB> (dossiers `data/realAWSCloudwatch`, `data/realKnownCause`, et `labels/combined_windows.json`).
-
-**5. Charger l'historique.**
+### 4. Installer l'environnement Python
 
 ```powershell
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
 pip install -r simulateur\requirements.txt
-cd simulateur
-python -W ignore producteur.py --mode train --delay 0
-cd ..
-"count 'nab_metrics'" | docker exec -i hbase hbase shell -n
 ```
 
-Résultat attendu : 46 274 lignes dans HBase, avec un débit d'environ 3 400 messages par seconde côté producteur.
+### 5. Préparer les données NAB et SMD
 
-## Interfaces
+- **NAB** (déjà dans `simulateur/data/` si cloné complet, sinon source <https://github.com/numenta/NAB>) :
+  - `data/train/` : `ec2_cpu_utilization_24ae8d`, `5f5533`, `77c1ca`, `825cc2`, `ac20cd`, `rds_cpu_utilization_cc0c53`, `e47b3b`, `cpu_utilization_asg_misconfiguration`
+  - `data/stream/` : `ec2_cpu_utilization_fe7f93`, `53ea38`
+- **SMD** (téléchargement automatique des 28 machines × 38 métriques depuis GitHub) :
+
+```powershell
+python simulateur\download_smd.py
+```
+
+### 6. Charger les historiques d'entraînement dans HBase
+
+```powershell
+# Historique NAB (~46 274 lignes dans nab_metrics)
+python -W ignore simulateur\producteur.py --mode train --delay 0
+
+# Historique SMD (~708 405 lignes dans smd_metrics, 28 machines)
+python -W ignore simulateur\producteur_smd.py --mode train --delay 0
+```
+
+Vérification dans HBase :
+
+```powershell
+"count 'nab_metrics'" | docker exec -i hbase hbase shell -n
+"count 'smd_metrics'" | docker exec -i hbase hbase shell -n
+```
+
+### 7. Lancer l'interface Streamlit
+
+```powershell
+streamlit run app_streamlit.py
+```
+
+---
+
+## Interfaces disponibles
 
 | Outil | Adresse |
 |---|---|
-| Kafka UI | <http://localhost:8085> |
-| HBase (état du cluster) | <http://localhost:16010> |
-| Zeppelin | <http://localhost:8888> (Import note, fichier `zeppelin/NAB_Supervision.json`) |
+| **Streamlit** (choix NAB / SMD, pilotage & flux HBase en direct) | <http://localhost:8501> |
+| **Kafka UI** (topics, partitions, messages) | <http://localhost:8085> |
+| **HBase Master** (état du cluster) | <http://localhost:16010> |
+| **HBase REST** (API lue par Streamlit / Zeppelin) | <http://localhost:8086> |
+| **Zeppelin** (importer `zeppelin/NAB_Supervision.json`) | <http://localhost:8888> |
 
-## Contrat avec la partie B
+---
 
-**Message d'entrée** (topic `metrics_nab`, broker `kafka:9092` dans le réseau Docker `projet-nab_nab-net`, ou `localhost:29092` depuis la machine) :
+## Contrat avec la partie B (Spark ML & Spark Streaming)
 
-```json
-{"rowkey": "ec2_cpu_utilization_24ae8d#2014-02-14 14:30:00", "series_id": "ec2_cpu_utilization_24ae8d", "timestamp": "2014-02-14 14:30:00", "value": 0.132, "label": 0}
-```
+Depuis un conteneur sur le réseau Docker `projet-nab_nab-net`, le broker Kafka est `kafka:9092`. Depuis la machine hôte (Windows), il est joignable sur `localhost:29092`.
 
-`label` vaut 1 quand le point est dans une fenêtre d'anomalie NAB. Il sert à l'évaluation, jamais comme variable explicative.
+### 1. Contrat NAB
 
-**Historique HBase** : table `nab_metrics`, famille `m`, colonnes `m:value` et `m:label`, clé de ligne `series_id#timestamp`. HBase stocke tout en texte : convertir `value` en double et `label` en entier. Les séries `fe7f93` et `53ea38` sont réservées au streaming, il faut les exclure de l'entraînement car elles finissent aussi dans la table.
-
-**Prédictions** (topic `predictions_nab`) : un message JSON par point, avec les champs `rowkey` (recopié de l'entrée), `value`, `label`, `prediction` (0 ou 1) et `score` (un seul nombre). L'ordre des champs est libre. Il faut les cinq, sinon Flume ignore le message sans erreur. Exemple d'écriture depuis Spark :
+- **Topic d'entrée (`metrics_nab`)** :
+  ```json
+  {"rowkey": "ec2_cpu_utilization_24ae8d#2014-02-14 14:30:00", "series_id": "ec2_cpu_utilization_24ae8d", "timestamp": "2014-02-14 14:30:00", "value": 0.132, "label": 0}
+  ```
+- **Table HBase (`nab_metrics`, famille `m`)** : `m:value`, `m:label`, clé `series_id#timestamp`. Exclure `fe7f93` et `53ea38` de l'entraînement (réservées au streaming).
+- **Topic de prédictions (`predictions_nab`)** : JSON contenant `rowkey`, `value`, `label`, `prediction` (0 ou 1) et `score`. Archivé par Flume dans `nab_predictions` (famille `p`).
 
 ```python
 from pyspark.sql.functions import to_json, struct, col
@@ -108,36 +155,38 @@ from pyspark.sql.functions import to_json, struct, col
      .writeStream.format("kafka")
      .option("kafka.bootstrap.servers", "kafka:9092")
      .option("topic", "predictions_nab")
-     .option("checkpointLocation", "/tmp/chk_pred")
+     .option("checkpointLocation", "/tmp/chk_pred_nab")
      .start())
 ```
 
-Flume les écrit dans la table `nab_predictions` (famille `p`), que Zeppelin affiche : précision, rappel, F1, courbes et alertes.
+### 2. Contrat SMD (28 machines × 38 métriques)
 
-## Tester l'affichage sans le modèle
+- **Topic d'entrée (`metrics_smd`, 4 partitions, clé = `machine`)** :
+  ```json
+  {"rowkey": "machine-1-1#000000", "machine": "machine-1-1", "step": 0, "m0": 0.075, "...", "m37": 0.0, "label": 0}
+  ```
+  - En mode `train` (~708 405 lignes) : données normales (`label = 0`).
+  - En mode `test` (~708 405 lignes) : flux annoté d'anomalies (`label = 0` ou `1`).
+- **Table HBase (`smd_metrics`, famille `m`)** : colonnes `m:m0` à `m:m37` et `m:label`, clé `machine#000000`.
+- **Topic de prédictions (`predictions_smd`)** : JSON contenant `rowkey`, `label`, `prediction` (0 ou 1) et `score`. Archivé par Flume dans `smd_predictions` (famille `p`) et affiché en direct dans Streamlit.
 
-`predictions_test.py` publie de fausses prédictions (une règle simple sur la moyenne glissante). C'est uniquement pour vérifier la chaîne d'affichage : ce n'est pas le modèle du projet. Avant de brancher les vraies prédictions, vider la table :
+---
+
+## Tester l'affichage sans modèle Spark (bouchons)
+
+Les scripts `predictions_test.py` (NAB) et `predictions_test_smd.py` (SMD) publient de fausses prédictions (moyenne glissante) pour vérifier l'affichage avant de brancher Spark Streaming. **Vider les tables de prédictions avant de brancher le vrai modèle :**
 
 ```powershell
-cd simulateur
-python -W ignore predictions_test.py --delay 0
-cd ..
 "truncate 'nab_predictions'" | docker exec -i hbase hbase shell -n
+"truncate 'smd_predictions'" | docker exec -i hbase hbase shell -n
 ```
 
-## Démonstration
+---
 
-Rejouer les séries de streaming à vitesse lente pour que les alertes apparaissent en direct :
+## Problèmes connus & solutions
 
-```powershell
-cd simulateur
-python -W ignore producteur.py --mode stream --delay 0.1
-```
-
-## Problèmes rencontrés
-
-- **HBase ne démarre pas dans Docker** : le ZooKeeper intégré n'écoute que sur `localhost`. Le `Dockerfile` ajoute un relais `socat` qui expose le port 2181 sur l'adresse du conteneur.
-- **Flume plante avec `OutOfMemoryError`** : Flume réserve 20 Mo par défaut. L'agent est lancé avec `-Xms256m -Xmx1g`.
-- **Flume supprime le sink HBase au démarrage** : avec le sérialiseur regex, la colonne de la clé de ligne doit s'appeler exactement `ROW_KEY`.
-- **Conflit de nom de conteneur** : un ancien conteneur `kafka` existait déjà, celui du projet s'appelle donc `kafka-nab`.
-- **Channel Flume en mémoire** : rapide mais non durable, les messages en transit sont perdus si l'agent s'arrête.
+- **Docker Desktop non démarré** : si `docker compose up -d` renvoie `open //./pipe/dockerDesktopLinuxEngine`, lancer Docker Desktop et attendre qu'il soit prêt.
+- **Topic SMD créé à 1 partition** : toujours stopper Flume (`docker compose stop flume`) avant de recréer un topic, sinon Flume déclenche l'auto-création à 1 partition.
+- **HBase ne démarre pas dans Docker** : le ZooKeeper intégré n'écoute que sur `localhost` ; `hbase/Dockerfile` ajoute un relais `socat` sur le port `2181`.
+- **Flume `OutOfMemoryError`** : l'agent est lancé avec `-Xms256m -Xmx1g` dans `flume/Dockerfile`.
+- **Flume ignore des messages** : avec `RegexHBase2EventSerializer`, la colonne de clé doit s'appeler `ROW_KEY` et tous les champs attendus par le regex doivent être présents dans le JSON.

@@ -1,3 +1,13 @@
-create 'nab_metrics', {NAME => 'm', VERSIONS => 1}
-describe 'nab_metrics'
+[
+  ['nab_metrics', 'm'],
+  ['nab_predictions', 'p'],
+  ['smd_metrics', 'm'],
+  ['smd_predictions', 'p']
+].each do |tbl, cf|
+  begin
+    create tbl, {NAME => cf, VERSIONS => 1}
+  rescue => e
+    puts "Table '#{tbl}' déjà présente (#{e.message.lines.first.strip})"
+  end
+end
 list

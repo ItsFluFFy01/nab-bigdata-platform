@@ -1,1 +1,5 @@
 kafka-python
+streamlit
+requests
+pandas
+plotly
