@@ -29,24 +29,59 @@ VARIANTES_TEMPORELLES = {
 }
 
 
+def retirer_chevauchement(df_hist, df_eval):
+    """Retire de l'historique les lignes identiques à celles de l'évaluation (fuite de données).
+
+    Dans HBase, la clé est machine#step : rejouer le flux de test (mode test) après l'historique
+    (mode train) écrase les lignes d'apprentissage par des lignes de test. Une ligne est retirée
+    si sa clé existe dans l'évaluation ET si ses 38 métriques sont identiques.
+    """
+    if df_eval is None or df_eval.empty:
+        return df_hist
+    ev = df_eval.set_index("rowkey")[SMD_FEATURES]
+    h = df_hist.set_index("rowkey", drop=False)
+    communes = h.index.intersection(ev.index)
+    if len(communes) == 0:
+        return df_hist
+    ecart = (h.loc[communes, SMD_FEATURES].to_numpy(float) - ev.loc[communes].to_numpy(float))
+    identiques = communes[np.nanmax(np.abs(ecart), axis=1) < 1e-6]
+    if len(identiques):
+        print(f"[fuite évitée] {len(identiques)} lignes de l'historique sont identiques à l'évaluation : retirées de l'apprentissage")
+        par_machine = pd.Series(identiques.str.split("#").str[0]).value_counts().to_dict()
+        print("  par machine :", par_machine)
+    return df_hist[~df_hist["rowkey"].isin(identiques)].reset_index(drop=True)
+
+
+MIN_HISTORIQUE = 2000  # en dessous, l'historique d'une machine est jugé insuffisant
+
+
 def entrainer_detecteurs(df_hist, df_val):
     """Un DetecteurMachine par machine (+ un modèle global de secours).
 
-    Apprentissage sur des données saines uniquement : l'historique de la machine
-    et, pour les machines sans historique, la période de calibrage (premiere moitié
-    de l'évaluation, lignes label == 0). Le test n'est jamais vu.
+    Apprentissage sur l'historique sain de la machine UNIQUEMENT : ainsi la validation et le test
+    sont tous deux hors échantillon, et le seuil calé sur la validation vaut aussi pour le test.
+    (Essayer d'ajouter la validation à l'apprentissage donnait des scores de validation trop
+    optimistes, donc un seuil trop bas et trop de fausses alertes sur le test.)
+    Seule exception : une machine sans historique suffisant est apprise sur sa période de
+    calibrage (lignes label == 0 de la première moitié de l'évaluation).
     """
     segments = {}
-    for source in (df_hist, df_val):
-        if source is None or source.empty:
-            continue
-        for machine, g in source.groupby("machine"):
+    for machine, g in df_hist.groupby("machine"):
+        g = g[g["label"] == 0].sort_values("step")
+        if len(g) >= 50:
+            segments[machine] = [g[SMD_FEATURES].fillna(0.0).to_numpy(dtype=float)]
+    tous = [seg for segs in segments.values() for seg in segs]
+
+    if df_val is not None and not df_val.empty:
+        for machine, g in df_val.groupby("machine"):
+            if sum(len(s) for s in segments.get(machine, [])) >= MIN_HISTORIQUE:
+                continue
             g = g[g["label"] == 0].sort_values("step")
             if len(g) >= 50:
                 segments.setdefault(machine, []).append(g[SMD_FEATURES].fillna(0.0).to_numpy(dtype=float))
+
     detecteurs = {m: DetecteurMachine().fit(segs) for m, segs in segments.items()}
-    tous = [seg for segs in segments.values() for seg in segs]
-    detecteurs["__global__"] = DetecteurMachine().fit(tous)
+    detecteurs["__global__"] = DetecteurMachine().fit(tous or [s for segs in segments.values() for s in segs])
     return detecteurs
 
 
@@ -68,6 +103,12 @@ def main():
     df_hist = pd.read_csv(DATA_HIST)
     if df_hist.empty:
         raise ValueError("smd_historique.csv est vide.")
+
+    if DATA_EVAL.exists():
+        df_hist = retirer_chevauchement(df_hist, pd.read_csv(DATA_EVAL))
+    if (df_hist["label"] == 1).any():
+        print(f"[attention] l'historique contient {int(df_hist['label'].sum())} lignes anormales "
+              "(données de test mélangées à l'historique ?) : seules les lignes label == 0 servent à l'apprentissage")
 
     spark = (
         SparkSession.builder.appName("smd-train")

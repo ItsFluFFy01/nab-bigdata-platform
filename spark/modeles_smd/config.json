@@ -1,6 +1,6 @@
 {
   "modele": "iforest_temporel",
-  "seuil": 1.0527057980380092,
+  "seuil": 1.0718253038685188,
   "train_rows": 25000,
   "machines": [
     "machine-1-1",
