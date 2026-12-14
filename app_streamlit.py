@@ -862,7 +862,7 @@ def page_anomalies():
             )
             fig_bar = px.bar(
                 df_melt, x="modele", y="Score", color="Métrique", barmode="group",
-                text_auto=".2f", title=f"Comparaison des 4 modèles ({dkey.upper()})",
+                text_auto=".2f", title=f"Comparaison des {len(df_comp)} modèles ({dkey.upper()})",
                 color_discrete_sequence=[C["blue"], C["teal"], C["orange"], C["purple"]],
             )
             fig_bar.update_yaxes(range=[0, 1.05])

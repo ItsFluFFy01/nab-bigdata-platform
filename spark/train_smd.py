@@ -10,13 +10,55 @@ from pyspark.sql import SparkSession
 from pyspark.sql.functions import col
 from pyspark.sql.types import DoubleType, IntegerType, StringType, StructField, StructType
 from sklearn.ensemble import IsolationForest
-from sklearn.metrics import f1_score, precision_score, recall_score, roc_auc_score
-from commun_smd import SMD_FEATURES, calculer_stats_normalisation, scorer_smd
+from sklearn.metrics import average_precision_score, f1_score, precision_score, recall_score, roc_auc_score
+from commun_smd import (
+    SMD_FEATURES, DetecteurMachine, calculer_stats_normalisation, scorer_smd,
+)
 
 APP_DIR = Path(__file__).resolve().parent
 DATA_HIST = APP_DIR / "data" / "smd_historique.csv"
 DATA_EVAL = APP_DIR / "data" / "smd_eval.csv"
 MODEL_DIR = APP_DIR / "modeles_smd"
+
+
+VARIANTES_TEMPORELLES = {
+    "iforest_temporel": "iforest",
+    "knn_temporel": "knn",
+    "zscore_temporel": "zscore",
+    "ensemble_temporel": None,
+}
+
+
+def entrainer_detecteurs(df_hist, df_val):
+    """Un DetecteurMachine par machine (+ un modèle global de secours).
+
+    Apprentissage sur des données saines uniquement : l'historique de la machine
+    et, pour les machines sans historique, la période de calibrage (premiere moitié
+    de l'évaluation, lignes label == 0). Le test n'est jamais vu.
+    """
+    segments = {}
+    for source in (df_hist, df_val):
+        if source is None or source.empty:
+            continue
+        for machine, g in source.groupby("machine"):
+            g = g[g["label"] == 0].sort_values("step")
+            if len(g) >= 50:
+                segments.setdefault(machine, []).append(g[SMD_FEATURES].fillna(0.0).to_numpy(dtype=float))
+    detecteurs = {m: DetecteurMachine().fit(segs) for m, segs in segments.items()}
+    tous = [seg for segs in segments.values() for seg in segs]
+    detecteurs["__global__"] = DetecteurMachine().fit(tous)
+    return detecteurs
+
+
+def scorer_flux_eval(detecteurs, df_eval, composante):
+    """Score chaque machine comme en streaming : série continue val + test, fenêtres causales."""
+    out = {}
+    for machine, g in df_eval.groupby("machine"):
+        g = g.sort_values("step")
+        det = detecteurs.get(machine, detecteurs["__global__"])
+        s, _ = det.score(g[SMD_FEATURES].fillna(0.0).to_numpy(dtype=float), composante=composante)
+        out.update(dict(zip(g["rowkey"], s)))
+    return pd.Series(out)
 
 
 def main():
@@ -103,24 +145,37 @@ def main():
     else:
         val, test = df_hist, df_hist
 
+    # --- Détecteurs temporels par machine ---
+    df_eval_all = df_eval if has_pos else df_hist
+    detecteurs = entrainer_detecteurs(df_hist, val if has_pos else None)
+    scores_temporels = {
+        nom: scorer_flux_eval(detecteurs, df_eval_all, comp) for nom, comp in VARIANTES_TEMPORELLES.items()
+    }
+
+    def scorer_df(nom, modele, df):
+        if nom in scores_temporels:
+            return scores_temporels[nom].loc[df["rowkey"]].to_numpy()
+        return scorer_smd(spark, nom, modele, df, stats=stats)
+
     resultats = []
-    for nom, modele in modeles.items():
-        s_val = scorer_smd(spark, nom, modele, val, stats=stats)
+    for nom, modele in list(modeles.items()) + [(n, None) for n in VARIANTES_TEMPORELLES]:
+        s_val = scorer_df(nom, modele, val)
         if has_pos and val["label"].nunique() >= 2:
             seuils = np.quantile(s_val, np.linspace(0.60, 0.995, 160))
             f1_vals = [f1_score(val["label"], s_val > s, zero_division=0) for s in seuils]
             best_i = int(np.argmax(f1_vals))
             seuil_opt = float(seuils[best_i])
             f1_v = float(f1_vals[best_i])
-            s_test = scorer_smd(spark, nom, modele, test, stats=stats)
+            s_test = scorer_df(nom, modele, test)
             pred = s_test > seuil_opt
             prec = float(precision_score(test["label"], pred, zero_division=0))
             rec = float(recall_score(test["label"], pred, zero_division=0))
             f1_t = float(f1_score(test["label"], pred, zero_division=0))
             auc_t = float(roc_auc_score(test["label"], s_test)) if test["label"].nunique() >= 2 else 0.5
+            ap_t = float(average_precision_score(test["label"], s_test)) if test["label"].nunique() >= 2 else 0.0
         else:
             seuil_opt = float(np.quantile(s_val, 0.98))
-            f1_v = prec = rec = f1_t = 0.0
+            f1_v = prec = rec = f1_t = ap_t = 0.0
             auc_t = 0.5
 
         resultats.append({
@@ -131,6 +186,7 @@ def main():
             "rappel": rec,
             "f1": f1_t,
             "auc": auc_t,
+            "ap": ap_t,
         })
 
     tableau = pd.DataFrame(resultats)
@@ -143,23 +199,30 @@ def main():
 
     candidats = tableau[tableau["modele"] != "zscore_max"]
     best = candidats.sort_values(["f1_val", "auc"]).iloc[-1]
+    # La validation ne compte que quelques dizaines de points anormaux : à F1 de validation
+    # comparable (écart < 0.1), on préfère l'ensemble, moins sensible au hasard d'un seul modèle.
+    ens = candidats[candidats["modele"] == "ensemble_temporel"]
+    if not ens.empty and best["f1_val"] - float(ens.iloc[0]["f1_val"]) < 0.1:
+        best = ens.iloc[0]
     nom_best = str(best["modele"])
-    if nom_best == "isolation_forest":
+    config = {
+        "modele": nom_best,
+        "seuil": float(best["seuil"]),
+        "train_rows": int(len(normal)),
+        "machines": sorted(df_hist["machine"].unique().tolist()),
+    }
+    if nom_best in VARIANTES_TEMPORELLES:
+        joblib.dump(detecteurs, MODEL_DIR / "detecteurs.joblib")
+        config["type"] = "temporel"
+        config["composante"] = VARIANTES_TEMPORELLES[nom_best]
+        config["machines_modelisees"] = sorted(k for k in detecteurs if k != "__global__")
+    elif nom_best == "isolation_forest":
         joblib.dump(iforest, MODEL_DIR / "iforest.joblib")
     else:
         modeles[nom_best].write().overwrite().save(str(MODEL_DIR / "pipeline"))
 
     with open(MODEL_DIR / "config.json", "w") as f:
-        json.dump(
-            {
-                "modele": nom_best,
-                "seuil": float(best["seuil"]),
-                "train_rows": int(len(normal)),
-                "machines": sorted(df_hist["machine"].unique().tolist()),
-            },
-            f,
-            indent=2,
-        )
+        json.dump(config, f, indent=2)
     print("Modèle SMD retenu :", nom_best)
     spark.stop()
 

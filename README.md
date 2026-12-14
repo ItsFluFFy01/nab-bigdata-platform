@@ -216,9 +216,10 @@ La couche analytique (dossier `spark/`, monté dans le conteneur `spark-nab` sur
      - `kmeans` (Spark ML `Pipeline` : `VectorAssembler` → `StandardScaler` → `KMeans(k=8)`),
      - `pca_reconstruction` (Spark ML `Pipeline` : `VectorAssembler` → `StandardScaler` → `PCA(k=10)`, score = erreur de reconstruction L2),
      - `isolation_forest` (`IsolationForest`).
+     - **Détecteur temporel par machine** (`DetecteurMachine`, variantes `iforest_temporel`, `knn_temporel`, `zscore_temporel`, `ensemble_temporel`) : un modèle par machine (régimes très différents d'un serveur à l'autre), features `[valeur | moyenne glissante | écart-type glissant]` sur 10 points, score normalisé par le quantile 99 % de données saines non vues, puis lissage causal sur 5 points. Les trois composantes (IsolationForest, kNN, z-score max) sont moyennées dans l'ensemble. En streaming, `ScoreurFlux` conserve par machine les 9 derniers points et les 4 derniers scores pour reproduire exactement le calcul batch.
      - L'évaluation (`Precision`, `Recall`, `F1`, `ROC-AUC`) et le calibrage du seuil optimal s'effectuent sur `spark/data/smd_eval.csv` (construit depuis `simulateur/data_smd/test/` et `test_label/`).
 3. **Sauvegarde des artefacts** :
-   - `spark/modeles/` (NAB) et `spark/modeles_smd/` (SMD) contiennent `comparaison.csv`, `config.json` (nom du modèle retenu + `seuil` optimal), et le modèle sérialisé (`iforest.joblib` ou `pipeline/` Spark ML `PipelineModel`, plus `stats.json` pour SMD).
+   - `spark/modeles/` (NAB) et `spark/modeles_smd/` (SMD) contiennent `comparaison.csv`, `config.json` (nom du modèle retenu + `seuil` optimal), et le modèle sérialisé (`iforest.joblib`, `detecteurs.joblib` pour le détecteur temporel SMD, ou `pipeline/` Spark ML `PipelineModel`, plus `stats.json` pour SMD).
 
 ### 2. Phase Streaming Temps Réel (Kafka → Spark Structured Streaming → Kafka → Flume → HBase)
 
@@ -229,7 +230,7 @@ Le flux temps réel suit exactement le même pipeline de bout en bout pour les d
    - **Flume** (`flume/conf/kafka-hbase.conf`) archive en parallèle les métriques brutes dans HBase (`nab_metrics` / `smd_metrics`).
    - **Spark Structured Streaming** (`spark/streaming.py` / `spark/streaming_smd.py`) lit le flux Kafka (`kafka:9092`, `startingOffsets = latest`) :
      - **NAB (`streaming.py`)** : micro-batches toutes les **5 secondes** (`checkpointLocation = /tmp/chk_nab`). Dans `foreachBatch(traiter)`, maintient un historique glissant en mémoire par `series_id` (`FENETRE = 48` derniers points) afin de recalculer exactement les mêmes 7 features (`ajouter_features`) qu'en Batch avant d'appeler `scorer(...)`.
-     - **SMD (`streaming_smd.py`)** : micro-batches toutes les **3 secondes** (`checkpointLocation = /tmp/chk_smd`). Parse les 38 métriques `m0..m37`, applique le modèle retenu (`PipelineModel` ou `iforest.joblib`) via `scorer_smd(...)`.
+     - **SMD (`streaming_smd.py`)** : micro-batches toutes les **3 secondes** (`checkpointLocation = /tmp/chk_smd`). Parse les 38 métriques `m0..m37`, applique le modèle retenu (`detecteurs.joblib` via `ScoreurFlux`, `PipelineModel` ou `iforest.joblib` via `scorer_smd(...)`).
 3. **Décision & Publication des prédictions** :
    - Chaque point reçoit `score` (continu) et `prediction = int(score > seuil)`.
    - Spark écrit les résultats JSON dans le topic Kafka de sortie (`predictions_nab` ou `predictions_smd`).

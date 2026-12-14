@@ -18,7 +18,7 @@ def b64d(texte: str) -> str:
     return base64.b64decode(texte).decode("utf-8", errors="replace")
 
 
-def scan_smd_hbase(machines=None, max_rows=30000):
+def scan_smd_hbase(machines=None, max_rows=300000):
     """Extrait les métriques SMD depuis HBase REST (smd_metrics)."""
     lignes = {}
     if machines:
@@ -79,7 +79,7 @@ def scan_smd_hbase(machines=None, max_rows=30000):
 def main():
     p = argparse.ArgumentParser(description="Exporte smd_metrics depuis HBase REST vers spark/data/smd_historique.csv")
     p.add_argument("--machines", nargs="*", default=None, help="Machines à exporter (optionnel)")
-    p.add_argument("--max-rows", type=int, default=30000, help="Nombre max de lignes HBase à exporter (0 = tout)")
+    p.add_argument("--max-rows", type=int, default=300000, help="Nombre max de lignes HBase à exporter (0 = tout)")
     args = p.parse_args()
 
     df = scan_smd_hbase(machines=args.machines or None, max_rows=args.max_rows)

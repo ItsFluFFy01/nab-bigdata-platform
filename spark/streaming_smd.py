@@ -7,7 +7,7 @@ from pyspark.ml import PipelineModel
 from pyspark.sql import SparkSession
 from pyspark.sql.functions import col, from_json, to_json, struct
 from pyspark.sql.types import DoubleType, IntegerType, StringType, StructField, StructType
-from commun_smd import SMD_FEATURES, scorer_smd
+from commun_smd import SMD_FEATURES, ScoreurFlux, scorer_smd
 
 APP_DIR = Path(__file__).resolve().parent
 MODEL_DIR = APP_DIR / "modeles_smd"
@@ -28,7 +28,12 @@ with open(MODEL_DIR / "stats.json") as f:
     stats = json.load(f)
 
 nom, seuil = config["modele"], float(config["seuil"])
-if nom == "isolation_forest":
+scoreur_flux = None
+modele = None
+if config.get("type") == "temporel":
+    # état par machine (fenêtre glissante + lissage) conservé d'un micro-batch à l'autre
+    scoreur_flux = ScoreurFlux(joblib.load(MODEL_DIR / "detecteurs.joblib"), composante=config.get("composante"))
+elif nom == "isolation_forest":
     modele = joblib.load(MODEL_DIR / "iforest.joblib")
 else:
     modele = PipelineModel.load(str(MODEL_DIR / "pipeline"))
@@ -43,7 +48,11 @@ def traiter(batch, batch_id):
     pdf = pdf.dropna(subset=["rowkey", "machine"])
     if pdf.empty:
         return
-    pdf["score"] = scorer_smd(spark, nom, modele, pdf, stats=stats).astype(float)
+    if scoreur_flux is not None:
+        pdf["step"] = pd.to_numeric(pdf["step"], errors="coerce").fillna(0).astype(int)
+        pdf = scoreur_flux.scorer(pdf)
+    else:
+        pdf["score"] = scorer_smd(spark, nom, modele, pdf, stats=stats).astype(float)
     pdf["prediction"] = (pdf["score"] > seuil).astype(int)
     pdf["label"] = pd.to_numeric(pdf["label"], errors="coerce").fillna(0).astype(int)
     pdf["step"] = pd.to_numeric(pdf["step"], errors="coerce").fillna(0).astype(int)
