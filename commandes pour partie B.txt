@@ -1,0 +1,19 @@
+- Historique :
+   (NAB) python spark\export.py
+   (SMD) python spark\export_smd.py
+
+- Entraînement : 
+   (NAB) docker exec -w /opt/app spark-nab /opt/spark/bin/spark-submit train.py
+   (SMD) docker exec -w /opt/app spark-nab /opt/spark/bin/spark-submit train_smd.py
+
+- Vider les anciennes prédictions :
+   (NAB) "truncate 'nab_predictions'" | docker exec -i hbase hbase shell -n
+   (SMD) "truncate 'smd_predictions'" | docker exec -i hbase hbase shell -n
+
+- Streaming :
+   (NAB) docker exec -w /opt/app spark-nab /opt/spark/bin/spark-submit --conf spark.jars.ivy=/tmp/.ivy --packages org.apache.spark:spark-sql-kafka-0-10_2.12:3.5.1 streaming.py
+   (SMD) docker exec -w /opt/app spark-nab /opt/spark/bin/spark-submit --conf spark.jars.ivy=/tmp/.ivy --packages org.apache.spark:spark-sql-kafka-0-10_2.12:3.5.1 streaming_smd.py
+
+- Dans une deuxième terminal, après ~1min,on  lance le simulateur (il faut activer l'environnement virtuel venv) :
+   (NAB) python simulateur\producteur.py --mode stream --delay 0.1
+   (SMD) python simulateur\producteur_smd.py --mode test --delay 0.1

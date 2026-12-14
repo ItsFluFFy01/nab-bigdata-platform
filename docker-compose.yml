@@ -16,7 +16,7 @@ services:
       KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
       KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
       KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
-    networks: [nab-net]
+    networks: [ nab-net ]
 
   hbase:
     build: ./hbase
@@ -26,7 +26,7 @@ services:
       - "16010:16010"
     volumes:
       - hbase-data:/data
-    networks: [nab-net]
+    networks: [ nab-net ]
 
   kafka-ui:
     image: provectuslabs/kafka-ui:latest
@@ -36,27 +36,27 @@ services:
     environment:
       KAFKA_CLUSTERS_0_NAME: nab
       KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: kafka:9092
-    depends_on: [kafka]
-    networks: [nab-net]
+    depends_on: [ kafka ]
+    networks: [ nab-net ]
 
   flume:
     build: ./flume
     container_name: flume-nab
-    depends_on: [kafka, hbase]
+    depends_on: [ kafka, hbase ]
     restart: on-failure
     volumes:
       - ./flume/conf:/opt/flume-conf:ro
-    networks: [nab-net]
+    networks: [ nab-net ]
 
   hbase-rest:
     image: projet-nab-hbase
     container_name: hbase-rest-nab
-    command: ["hbase", "rest", "start", "-p", "8080"]
+    command: [ "hbase", "rest", "start", "-p", "8080" ]
     ports:
       - "8086:8080"
-    depends_on: [hbase]
+    depends_on: [ hbase ]
     restart: on-failure
-    networks: [nab-net]
+    networks: [ nab-net ]
 
   zeppelin:
     image: apache/zeppelin:0.11.1
@@ -65,8 +65,17 @@ services:
       - "8888:8080"
     volumes:
       - zeppelin-notebook:/opt/zeppelin/notebook
-    depends_on: [hbase-rest]
-    networks: [nab-net]
+    depends_on: [ hbase-rest ]
+    networks: [ nab-net ]
+
+  spark:
+    build: ./spark
+    container_name: spark-nab
+    user: root
+    volumes:
+      - ./spark:/opt/app
+    command: [ "sleep", "infinity" ]
+    networks: [ nab-net ]
 
 volumes:
   hbase-data:

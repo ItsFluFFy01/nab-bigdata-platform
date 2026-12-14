@@ -1,7 +1,7 @@
 {
   "paragraphs": [
     {
-      "text": "%md\n# Supervision des anomalies sur métriques de serveurs (SMD)\n\nCe tableau de bord lit **HBase** (`smd_metrics` et `smd_predictions`) via la passerelle REST (`http://hbase-rest:8080`) et présente :\n\n1. **Vue d'ensemble et statistiques** de la machine sélectionnée (28 serveurs disponibles) ;\n2. **Courbes temporelles multivariées** (`m0` à `m3`) avec mise en évidence des anomalies ;\n3. **Profil des 10 premières métriques** (`m0` à `m9` : moyenne et dispersion) ;\n4. **Suivi des prédictions temps réel** (`smd_predictions` : score, alertes, Précision, Rappel, F1).\n",
+      "text": "%md\n# Supervision des anomalies sur métriques de serveurs (SMD)\n\nCe tableau de bord lit **HBase** (`smd_metrics` et `smd_predictions`) via la passerelle REST (`http://hbase-rest:8080`) et présente :\n\n1. **Vue d'ensemble et statistiques** de la machine sélectionnée (3 machines : `machine-1-1`, `machine-1-2`, `machine-1-3`) ;\n2. **Courbes temporelles multivariées** (`m0` à `m3`) avec mise en évidence des anomalies ;\n3. **Profil des 10 premières métriques** (`m0` à `m9` : moyenne et dispersion) ;\n4. **Suivi des prédictions temps réel** (`smd_predictions` : modèle déployé, score, alertes, Précision, Rappel, F1 par machine et global).\n",
       "user": "anonymous",
       "config": {
         "colWidth": 12,
@@ -10,14 +10,17 @@
         "fontSize": 9,
         "enabled": true
       },
-      "settings": { "params": {}, "forms": {} },
+      "settings": {
+        "params": {},
+        "forms": {}
+      },
       "apps": [],
       "jobName": "paragraph_smd_001",
       "id": "paragraph_smd_001",
       "status": "READY"
     },
     {
-      "text": "%python\nimport base64, json, urllib.request, urllib.error\nfrom urllib.parse import urlparse\nimport pandas as pd\nimport matplotlib\nmatplotlib.use(\"Agg\")\nimport matplotlib.pyplot as plt\n\nHBASE_REST    = \"http://hbase-rest:8080\"\nTABLE_METRICS = \"smd_metrics\"\nTABLE_PREDS   = \"smd_predictions\"\nMACHINES      = ([f\"machine-1-{i}\" for i in range(1, 9)] +\n                 [f\"machine-2-{i}\" for i in range(1, 10)] +\n                 [f\"machine-3-{i}\" for i in range(1, 12)])\nMETRIQUES_VUE = [\"m0\", \"m1\", \"m2\", \"m3\"]\nMETRIQUES_10  = [f\"m{i}\" for i in range(10)]\n\nCOULEURS = [\"#1b365d\", \"#2b6cb0\", \"#2f855a\", \"#805ad5\"]\nROUGE, ORANGE = \"#d9534f\", \"#ed8936\"\n\ndef _b64(s):   return base64.b64encode(s.encode()).decode()\ndef _unb64(s): return base64.b64decode(s).decode()\n\ndef hbase_scan(table, columns, start=None, stop=None, batch=2000, max_rows=10000):\n    attrs = ' batch=\"%d\"' % batch\n    if start: attrs += ' startRow=\"%s\"' % _b64(start)\n    if stop:  attrs += ' endRow=\"%s\"' % _b64(stop)\n    body = \"<Scanner%s>%s</Scanner>\" % (attrs, \"\".join(\"<column>%s</column>\" % _b64(c) for c in columns))\n    req = urllib.request.Request(\"%s/%s/scanner\" % (HBASE_REST, table), data=body.encode(),\n                                 method=\"PUT\", headers={\"Content-Type\": \"text/xml\"})\n    with urllib.request.urlopen(req, timeout=60) as r:\n        scanner = urlparse(r.headers[\"Location\"]).path\n    rows = {}\n    try:\n        while len(rows) < max_rows:\n            req = urllib.request.Request(HBASE_REST + scanner, headers={\"Accept\": \"application/json\"})\n            with urllib.request.urlopen(req, timeout=120) as r:\n                if r.status == 204:\n                    break\n                data = json.loads(r.read())\n            for row in data.get(\"Row\", []):\n                rec = rows.setdefault(_unb64(row[\"key\"]), {})\n                for c in row[\"Cell\"]:\n                    rec[_unb64(c[\"column\"])] = _unb64(c[\"$\"])\n                if len(rows) >= max_rows:\n                    break\n    finally:\n        try:\n            urllib.request.urlopen(urllib.request.Request(HBASE_REST + scanner, method=\"DELETE\"), timeout=10)\n        except Exception:\n            pass\n    if not rows:\n        return pd.DataFrame()\n    df = pd.DataFrame.from_dict(rows, orient=\"index\")\n    df.index.name = \"rowkey\"\n    return df.reset_index()\n\ndef charger_smd(machine, metriques=METRIQUES_10, max_rows=10000):\n    cols = [\"m:\" + m for m in metriques] + [\"m:label\"]\n    df = hbase_scan(TABLE_METRICS, cols, start=machine + \"#\", stop=machine + \"$\", max_rows=max_rows)\n    if df.empty:\n        return df\n    cle = df[\"rowkey\"].str.split(\"#\", n=1, expand=True)\n    df[\"machine\"] = cle[0]\n    df[\"step\"] = cle[1].astype(int)\n    for m in metriques:\n        if \"m:\" + m in df:\n            df[m] = df[\"m:\" + m].astype(float)\n    df[\"label\"] = df[\"m:label\"].astype(float).astype(int) if \"m:label\" in df else 0\n    return df.sort_values(\"step\").reset_index(drop=True)\n\ndef charger_predictions_smd(machine, max_rows=10000):\n    try:\n        df = hbase_scan(TABLE_PREDS, [\"p:label\", \"p:prediction\", \"p:score\"],\n                        start=machine + \"#\", stop=machine + \"$\", max_rows=max_rows)\n    except urllib.error.HTTPError:\n        return pd.DataFrame()\n    if df.empty:\n        return df\n    cle = df[\"rowkey\"].str.split(\"#\", n=1, expand=True)\n    df[\"step\"] = cle[1].astype(int)\n    df[\"label\"] = df[\"p:label\"].astype(float).astype(int)\n    df[\"prediction\"] = df[\"p:prediction\"].astype(float).astype(int)\n    df[\"score\"] = df[\"p:score\"].astype(float) if \"p:score\" in df else float(\"nan\")\n    return df.sort_values(\"step\").reset_index(drop=True)\n\ndef style_ax(ax):\n    ax.spines[\"top\"].set_visible(False)\n    ax.spines[\"right\"].set_visible(False)\n    ax.grid(True, linestyle=\"--\", alpha=0.25)\n\ndef montrer():\n    z.show(plt)\n    plt.close(\"all\")\n\nprint(\"Connecté à HBase REST :\", HBASE_REST)\n",
+      "text": "%python\nimport base64, json, urllib.request, urllib.error\nfrom urllib.parse import urlparse\nimport pandas as pd\nimport matplotlib\nmatplotlib.use(\"Agg\")\nimport matplotlib.pyplot as plt\n\nHBASE_REST    = \"http://hbase-rest:8080\"\nTABLE_METRICS = \"smd_metrics\"\nTABLE_PREDS   = \"smd_predictions\"\nMACHINES      = [\"machine-1-1\", \"machine-1-2\", \"machine-1-3\"]   # machines réellement ingérées / prédites\nMETRIQUES_VUE = [\"m0\", \"m1\", \"m2\", \"m3\"]\nMETRIQUES_10  = [f\"m{i}\" for i in range(10)]\n\nCOULEURS = [\"#1b365d\", \"#2b6cb0\", \"#2f855a\", \"#805ad5\"]\nROUGE, ORANGE = \"#d9534f\", \"#ed8936\"\n\ndef _b64(s):   return base64.b64encode(s.encode()).decode()\ndef _unb64(s): return base64.b64decode(s).decode()\n\ndef hbase_scan(table, columns, start=None, stop=None, batch=2000, max_rows=10000):\n    attrs = ' batch=\"%d\"' % batch\n    if start: attrs += ' startRow=\"%s\"' % _b64(start)\n    if stop:  attrs += ' endRow=\"%s\"' % _b64(stop)\n    body = \"<Scanner%s>%s</Scanner>\" % (attrs, \"\".join(\"<column>%s</column>\" % _b64(c) for c in columns))\n    req = urllib.request.Request(\"%s/%s/scanner\" % (HBASE_REST, table), data=body.encode(),\n                                 method=\"PUT\", headers={\"Content-Type\": \"text/xml\"})\n    with urllib.request.urlopen(req, timeout=60) as r:\n        scanner = urlparse(r.headers[\"Location\"]).path\n    rows = {}\n    try:\n        while len(rows) < max_rows:\n            req = urllib.request.Request(HBASE_REST + scanner, headers={\"Accept\": \"application/json\"})\n            with urllib.request.urlopen(req, timeout=120) as r:\n                if r.status == 204:\n                    break\n                data = json.loads(r.read())\n            for row in data.get(\"Row\", []):\n                rec = rows.setdefault(_unb64(row[\"key\"]), {})\n                for c in row[\"Cell\"]:\n                    rec[_unb64(c[\"column\"])] = _unb64(c[\"$\"])\n                if len(rows) >= max_rows:\n                    break\n    finally:\n        try:\n            urllib.request.urlopen(urllib.request.Request(HBASE_REST + scanner, method=\"DELETE\"), timeout=10)\n        except Exception:\n            pass\n    if not rows:\n        return pd.DataFrame()\n    df = pd.DataFrame.from_dict(rows, orient=\"index\")\n    df.index.name = \"rowkey\"\n    return df.reset_index()\n\ndef charger_smd(machine, metriques=METRIQUES_10, max_rows=10000):\n    cols = [\"m:\" + m for m in metriques] + [\"m:label\"]\n    df = hbase_scan(TABLE_METRICS, cols, start=machine + \"#\", stop=machine + \"$\", max_rows=max_rows)\n    if df.empty:\n        return df\n    cle = df[\"rowkey\"].str.split(\"#\", n=1, expand=True)\n    df[\"machine\"] = cle[0]\n    df[\"step\"] = cle[1].astype(int)\n    for m in metriques:\n        if \"m:\" + m in df:\n            df[m] = df[\"m:\" + m].astype(float)\n    df[\"label\"] = df[\"m:label\"].astype(float).astype(int) if \"m:label\" in df else 0\n    return df.sort_values(\"step\").reset_index(drop=True)\n\ndef charger_predictions_smd(machine, max_rows=10000):\n    try:\n        df = hbase_scan(TABLE_PREDS, [\"p:label\", \"p:prediction\", \"p:score\"],\n                        start=machine + \"#\", stop=machine + \"$\", max_rows=max_rows)\n    except urllib.error.HTTPError:\n        return pd.DataFrame()\n    if df.empty:\n        return df\n    cle = df[\"rowkey\"].str.split(\"#\", n=1, expand=True)\n    df[\"step\"] = cle[1].astype(int)\n    df[\"label\"] = df[\"p:label\"].astype(float).astype(int)\n    df[\"prediction\"] = df[\"p:prediction\"].astype(float).astype(int)\n    df[\"score\"] = df[\"p:score\"].astype(float) if \"p:score\" in df else float(\"nan\")\n    return df.sort_values(\"step\").reset_index(drop=True)\n\ndef style_ax(ax):\n    ax.spines[\"top\"].set_visible(False)\n    ax.spines[\"right\"].set_visible(False)\n    ax.grid(True, linestyle=\"--\", alpha=0.25)\n\ndef montrer():\n    z.show(plt)\n    plt.close(\"all\")\n\nprint(\"Connecté à HBase REST :\", HBASE_REST)\n",
       "user": "anonymous",
       "config": {
         "colWidth": 12,
@@ -26,7 +29,10 @@
         "fontSize": 9,
         "enabled": true
       },
-      "settings": { "params": {}, "forms": {} },
+      "settings": {
+        "params": {},
+        "forms": {}
+      },
       "apps": [],
       "jobName": "paragraph_smd_002",
       "id": "paragraph_smd_002",
@@ -42,14 +48,17 @@
         "fontSize": 9,
         "enabled": true
       },
-      "settings": { "params": {}, "forms": {} },
+      "settings": {
+        "params": {},
+        "forms": {}
+      },
       "apps": [],
       "jobName": "paragraph_smd_003",
       "id": "paragraph_smd_003",
       "status": "READY"
     },
     {
-      "text": "%python\nmachine = z.select(\"Machine\", [(m, m) for m in MACHINES], \"machine-1-1\")\ndf = charger_smd(machine, METRIQUES_10, max_rows=10000)\n\nif df.empty:\n    print(f\"Aucune donnée trouvée dans '{TABLE_METRICS}' pour {machine}.\")\nelse:\n    nb_anom = int(df[\"label\"].sum())\n    pct_anom = 100.0 * nb_anom / len(df)\n    print(f\"{machine} | {len(df):,} points chargés (steps {df['step'].min()} → {df['step'].max()}) | {nb_anom} anomalies ({pct_anom:.1f} %)\".replace(\",\", \" \"))\n    stats = [{\n        \"Métrique\": m,\n        \"Min\": round(float(df[m].min()), 4),\n        \"Moyenne\": round(float(df[m].mean()), 4),\n        \"Max\": round(float(df[m].max()), 4),\n        \"Écart-type\": round(float(df[m].std()), 4)\n    } for m in METRIQUES_10 if m in df]\n    z.show(pd.DataFrame(stats))\n",
+      "text": "%python\nmachine = z.select(\"Machine\", [(m, m) for m in MACHINES], \"machine-1-2\")\ndf = charger_smd(machine, METRIQUES_10, max_rows=10000)\n\nif df.empty:\n    print(f\"Aucune donnée trouvée dans '{TABLE_METRICS}' pour {machine}.\")\nelse:\n    nb_anom = int(df[\"label\"].sum())\n    pct_anom = 100.0 * nb_anom / len(df)\n    print(f\"{machine} | {len(df):,} points chargés (steps {df['step'].min()} → {df['step'].max()}) | {nb_anom} anomalies ({pct_anom:.1f} %)\".replace(\",\", \" \"))\n    stats = [{\n        \"Métrique\": m,\n        \"Min\": round(float(df[m].min()), 4),\n        \"Moyenne\": round(float(df[m].mean()), 4),\n        \"Max\": round(float(df[m].max()), 4),\n        \"Écart-type\": round(float(df[m].std()), 4)\n    } for m in METRIQUES_10 if m in df]\n    z.show(pd.DataFrame(stats))\n",
       "user": "anonymous",
       "config": {
         "colWidth": 12,
@@ -58,7 +67,12 @@
         "fontSize": 9,
         "enabled": true
       },
-      "settings": { "params": { "Machine": "machine-1-1" }, "forms": {} },
+      "settings": {
+        "params": {
+          "Machine": "machine-1-2"
+        },
+        "forms": {}
+      },
       "apps": [],
       "jobName": "paragraph_smd_004",
       "id": "paragraph_smd_004",
@@ -74,7 +88,10 @@
         "fontSize": 9,
         "enabled": true
       },
-      "settings": { "params": {}, "forms": {} },
+      "settings": {
+        "params": {},
+        "forms": {}
+      },
       "apps": [],
       "jobName": "paragraph_smd_004b",
       "id": "paragraph_smd_004b",
@@ -90,7 +107,10 @@
         "fontSize": 9,
         "enabled": true
       },
-      "settings": { "params": {}, "forms": {} },
+      "settings": {
+        "params": {},
+        "forms": {}
+      },
       "apps": [],
       "jobName": "paragraph_smd_004c",
       "id": "paragraph_smd_004c",
@@ -106,10 +126,51 @@
         "fontSize": 9,
         "enabled": true
       },
-      "settings": { "params": {}, "forms": {} },
+      "settings": {
+        "params": {},
+        "forms": {}
+      },
       "apps": [],
       "jobName": "paragraph_smd_005",
       "id": "paragraph_smd_005",
+      "status": "READY"
+    },
+    {
+      "text": "%python\nimport io\n# Modèle déployé dans le streaming SMD (spark/modeles_smd/config.json) et comparaison des 4 modèles sur le jeu de test\nMODELE_SMD = {\"modele\": \"isolation_forest\", \"seuil\": 0.7715466923882139}\nCOMPARAISON_SMD = \"\"\"modele,seuil,f1_val,precision,rappel,f1,auc\nzscore_max,27.527540655000816,0.33009708737864074,0.5,0.13089005235602094,0.2074688796680498,0.8073055935772494\nkmeans,11050.187110367344,0.07766990291262135,0.1348314606741573,0.06282722513089005,0.0857142857142857,0.6343726281842879\npca_reconstruction,418.12741997567315,0.022920759659462997,0.023488773747841106,0.35602094240837695,0.0440699935191186,0.6409847377652199\nisolation_forest,0.7715466923882139,0.16037735849056606,0.0,0.0,0.0,0.7154136149428328\"\"\"\ncomp = pd.read_csv(io.StringIO(COMPARAISON_SMD)).round(3)\ncomp[\"retenu\"] = comp[\"modele\"].map(lambda m: \"oui\" if m == MODELE_SMD[\"modele\"] else \"\")\nprint(\"%html <h4>Modèle déployé : {} · seuil de score {:.3f} (alerte si score > seuil)</h4>\".format(MODELE_SMD[\"modele\"], MODELE_SMD[\"seuil\"]))\nz.show(comp)\n",
+      "user": "anonymous",
+      "config": {
+        "colWidth": 12,
+        "editorMode": "ace/mode/python",
+        "editorHide": false,
+        "fontSize": 9,
+        "enabled": true
+      },
+      "settings": {
+        "params": {},
+        "forms": {}
+      },
+      "apps": [],
+      "jobName": "paragraph_smd_modele",
+      "id": "paragraph_smd_modele",
+      "status": "READY"
+    },
+    {
+      "text": "%python\ndef charger_toutes_predictions_smd(max_rows=30000):\n    \"\"\"Prédictions de toutes les machines (table smd_predictions).\"\"\"\n    try:\n        d = hbase_scan(TABLE_PREDS, [\"p:label\", \"p:prediction\", \"p:score\"], max_rows=max_rows)\n    except urllib.error.HTTPError:\n        return pd.DataFrame()\n    if d.empty:\n        return d\n    cle = d[\"rowkey\"].str.split(\"#\", n=1, expand=True)\n    d[\"machine\"] = cle[0]\n    d[\"step\"] = cle[1].astype(int)\n    d[\"label\"] = d[\"p:label\"].astype(float).astype(int)\n    d[\"prediction\"] = d[\"p:prediction\"].astype(float).astype(int)\n    d[\"score\"] = d[\"p:score\"].astype(float) if \"p:score\" in d else float(\"nan\")\n    return d.sort_values([\"machine\", \"step\"]).reset_index(drop=True)\n\ndef _prf(g):\n    tp = int(((g[\"prediction\"] == 1) & (g[\"label\"] == 1)).sum())\n    fp = int(((g[\"prediction\"] == 1) & (g[\"label\"] == 0)).sum())\n    fn = int(((g[\"prediction\"] == 0) & (g[\"label\"] == 1)).sum())\n    p = tp / (tp + fp) if tp + fp else 0.0\n    r = tp / (tp + fn) if tp + fn else 0.0\n    f = 2 * p * r / (p + r) if p + r else 0.0\n    return pd.Series({\"points\": len(g), \"anomalies_reelles\": int(g[\"label\"].sum()), \"alertes\": int(g[\"prediction\"].sum()),\n                      \"precision\": round(p, 3), \"rappel\": round(r, 3), \"F1\": round(f, 3)})\n\ntoutes = charger_toutes_predictions_smd()\nif toutes.empty:\n    print(\"Aucune prédiction trouvée dans 'smd_predictions'.\")\nelse:\n    g = _prf(toutes)\n    print(\"%html <h4>{:,} points prédits · {:,} alertes · précision {:.2f} · rappel {:.2f} · F1 {:.2f} (toutes machines)</h4>\".format(\n        int(g[\"points\"]), int(g[\"alertes\"]), g[\"precision\"], g[\"rappel\"], g[\"F1\"]).replace(\",\", \" \"))\n    z.show(toutes.groupby(\"machine\").apply(_prf).reset_index())\n",
+      "user": "anonymous",
+      "config": {
+        "colWidth": 12,
+        "editorMode": "ace/mode/python",
+        "editorHide": false,
+        "fontSize": 9,
+        "enabled": true
+      },
+      "settings": {
+        "params": {},
+        "forms": {}
+      },
+      "apps": [],
+      "jobName": "paragraph_smd_global",
+      "id": "paragraph_smd_global",
       "status": "READY"
     },
     {
@@ -122,7 +183,10 @@
         "fontSize": 9,
         "enabled": true
       },
-      "settings": { "params": {}, "forms": {} },
+      "settings": {
+        "params": {},
+        "forms": {}
+      },
       "apps": [],
       "jobName": "paragraph_smd_006",
       "id": "paragraph_smd_006",

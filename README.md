@@ -29,8 +29,11 @@ SMD (TXT, 38 métriques)   ──► producteur_smd.py ──► Kafka (metrics_
 | `flume/` | Image Flume 1.11 et configuration de l'agent (`conf/kafka-hbase.conf` pour NAB & SMD) |
 | `hbase-scripts/` | Script idempotent de création des 4 tables HBase (`create_table.hbase`) |
 | `simulateur/` | `producteur.py` (NAB), `producteur_smd.py` (SMD), `download_smd.py`, et bouchons `predictions_test*.py` |
+| `spark/` | Batch ML (`export*.py`, `train*.py`, `commun*.py`) et Spark Streaming (`streaming.py`, `streaming_smd.py`) |
 | `zeppelin/` | Notebooks à importer (`NAB_Supervision.json` et `SMD_Supervision.json`) |
-| `app_streamlit.py` | Interface Streamlit de pilotage (NAB / SMD) et lecture HBase en direct |
+| `app_streamlit.py` | Interface Dark Enterprise (`PulseOps`) : 5 pages de supervision, automatisation Batch & Streaming |
+| `dashboard_backend.py` | Backend Streamlit : scanner HBase REST (regroupé par `rowkey`), pilotage Docker/Spark et explorateur local |
+| `.streamlit/config.toml` | Thème Dark Enterprise Streamlit (`#0B1220`, `#111C2E`, `#22D3EE`) |
 
 ---
 
@@ -190,3 +193,150 @@ Les scripts `predictions_test.py` (NAB) et `predictions_test_smd.py` (SMD) publi
 - **HBase ne démarre pas dans Docker** : le ZooKeeper intégré n'écoute que sur `localhost` ; `hbase/Dockerfile` ajoute un relais `socat` sur le port `2181`.
 - **Flume `OutOfMemoryError`** : l'agent est lancé avec `-Xms256m -Xmx1g` dans `flume/Dockerfile`.
 - **Flume ignore des messages** : avec `RegexHBase2EventSerializer`, la colonne de clé doit s'appeler `ROW_KEY` et tous les champs attendus par le regex doivent être présents dans le JSON.
+
+---
+
+## Fonctionnement détaillé du Batch ML et du Streaming Spark
+
+La couche analytique (dossier `spark/`, monté dans le conteneur `spark-nab` sur `/opt/app`) implémente deux pipelines complets pour **NAB** (univarié) et **SMD** (multivarié 38D).
+
+### 1. Phase Batch (HBase → Export → Entraînement & Sélection)
+
+1. **Export depuis HBase REST** (`spark/export.py` pour NAB, `spark/export_smd.py` pour SMD) :
+   - Interroge la passerelle HBase REST (`HBASE_REST_URL`, soit `http://hbase-rest:8080` dans Docker ou `http://localhost:8086` depuis l'hôte) via `PUT /<table>/scanner`.
+   - Regroupe les cellules par `rowkey` (essentiel pour `smd_metrics` qui comporte 39 colonnes `m0..m37` + `label`) et génère `spark/data/historique.csv` (NAB, en excluant les 2 séries streaming `fe7f93` et `53ea38`) ou `spark/data/smd_historique.csv` (SMD).
+2. **Feature engineering & Entraînement multi-modèles** :
+   - **NAB (`spark/train.py` & `spark/commun.py`)** : découpe chaque série en train (60 %) / validation (20 %) / test (20 %), calcule 7 variables glissantes sur `FENETRE = 48` points (`z`, `abs_z`, `delta`, `ecart_court`, `lag1`, `lag2`, `lag3`), puis entraîne sur données saines (`label == 0`) :
+     - `zscore` (référence statistique),
+     - `kmeans` (Spark ML `Pipeline` : `VectorAssembler` → `StandardScaler` → `KMeans(k=4)`),
+     - `erreur_prediction` (Spark ML `Pipeline` : `VectorAssembler` → `GBTRegressor`),
+     - `isolation_forest` (`sklearn.ensemble.IsolationForest`).
+   - **SMD (`spark/train_smd.py` & `spark/commun_smd.py`)** : lit directement `smd_historique.csv` côté JVM Spark (`master("local[2]")`, `spark.driver.memory=512m`) et entraîne sur les 38 métriques `m0..m37` :
+     - `zscore_max` (RMS des 5 plus grands écarts normalisés),
+     - `kmeans` (Spark ML `Pipeline` : `VectorAssembler` → `StandardScaler` → `KMeans(k=8)`),
+     - `pca_reconstruction` (Spark ML `Pipeline` : `VectorAssembler` → `StandardScaler` → `PCA(k=10)`, score = erreur de reconstruction L2),
+     - `isolation_forest` (`IsolationForest`).
+     - L'évaluation (`Precision`, `Recall`, `F1`, `ROC-AUC`) et le calibrage du seuil optimal s'effectuent sur `spark/data/smd_eval.csv` (construit depuis `simulateur/data_smd/test/` et `test_label/`).
+3. **Sauvegarde des artefacts** :
+   - `spark/modeles/` (NAB) et `spark/modeles_smd/` (SMD) contiennent `comparaison.csv`, `config.json` (nom du modèle retenu + `seuil` optimal), et le modèle sérialisé (`iforest.joblib` ou `pipeline/` Spark ML `PipelineModel`, plus `stats.json` pour SMD).
+
+### 2. Phase Streaming Temps Réel (Kafka → Spark Structured Streaming → Kafka → Flume → HBase)
+
+Le flux temps réel suit exactement le même pipeline de bout en bout pour les deux datasets :
+
+1. **Producteur Kafka** (`simulateur/producteur.py` ou `producteur_smd.py`) publie chaque mesure en JSON sur `metrics_nab` ou `metrics_smd`.
+2. **Double consommation Kafka** :
+   - **Flume** (`flume/conf/kafka-hbase.conf`) archive en parallèle les métriques brutes dans HBase (`nab_metrics` / `smd_metrics`).
+   - **Spark Structured Streaming** (`spark/streaming.py` / `spark/streaming_smd.py`) lit le flux Kafka (`kafka:9092`, `startingOffsets = latest`) :
+     - **NAB (`streaming.py`)** : micro-batches toutes les **5 secondes** (`checkpointLocation = /tmp/chk_nab`). Dans `foreachBatch(traiter)`, maintient un historique glissant en mémoire par `series_id` (`FENETRE = 48` derniers points) afin de recalculer exactement les mêmes 7 features (`ajouter_features`) qu'en Batch avant d'appeler `scorer(...)`.
+     - **SMD (`streaming_smd.py`)** : micro-batches toutes les **3 secondes** (`checkpointLocation = /tmp/chk_smd`). Parse les 38 métriques `m0..m37`, applique le modèle retenu (`PipelineModel` ou `iforest.joblib`) via `scorer_smd(...)`.
+3. **Décision & Publication des prédictions** :
+   - Chaque point reçoit `score` (continu) et `prediction = int(score > seuil)`.
+   - Spark écrit les résultats JSON dans le topic Kafka de sortie (`predictions_nab` ou `predictions_smd`).
+4. **Archivage HBase & Restitution** :
+   - Flume consomme `predictions_nab` / `predictions_smd` via `RegexHBase2EventSerializer` et écrit dans HBase (`nab_predictions` / `smd_predictions`, famille `p`).
+   - Streamlit (`app_streamlit.py`) et Zeppelin (`:8888`) interrogent HBase REST (`:8086` / `:8080`) pour afficher les courbes, alertes, scores et métriques en direct.
+
+---
+
+## Utilisation du Batch et du Streaming dans le Terminal (PowerShell)
+
+Toutes les commandes Spark sont exécutées dans le conteneur `spark-nab` (où PySpark 3.5.1 et le connecteur Kafka sont pré-installés) avec `--driver-memory 512m` pour garantir la stabilité mémoire de Docker Desktop.
+
+### 1. Exécuter le pipeline Batch depuis le terminal
+
+**Pour NAB :**
+```powershell
+# Export HBase -> spark/data/historique.csv
+docker exec -e HBASE_REST_URL=http://hbase-rest:8080 spark-nab python3 /opt/app/export.py
+
+# Entraînement & sélection du meilleur modèle -> spark/modeles/
+docker exec spark-nab /opt/spark/bin/spark-submit --driver-memory 512m /opt/app/train.py
+```
+
+**Pour SMD :**
+```powershell
+# Export HBase -> spark/data/smd_historique.csv (ex. 20 000 lignes)
+docker exec -e HBASE_REST_URL=http://hbase-rest:8080 spark-nab python3 /opt/app/export_smd.py --machines machine-1-1 machine-1-2 --max-rows 20000
+
+# Générer spark/data/smd_eval.csv depuis les fichiers test/ + test_label/ locaux
+.\.venv\Scripts\python.exe -c "import sys; sys.path.insert(0, '.'); from dashboard_backend import prepare_smd_eval_from_local; print(prepare_smd_eval_from_local(['machine-1-1', 'machine-1-2']))"
+
+# Entraînement & sélection -> spark/modeles_smd/
+docker exec spark-nab /opt/spark/bin/spark-submit --driver-memory 512m /opt/app/train_smd.py
+```
+
+### 2. Exécuter le Streaming temps réel depuis le terminal
+
+**Étape A — (Optionnel) Nettoyer d'anciennes prédictions de test :**
+```powershell
+"truncate 'nab_predictions'" | docker exec -i hbase hbase shell -n
+"truncate 'smd_predictions'" | docker exec -i hbase hbase shell -n
+```
+
+**Étape B — Démarrer Spark Streaming dans `spark-nab` :**
+```powershell
+# Streaming NAB (en arrière-plan avec logs dans /tmp/spark_nab.log)
+docker exec -d spark-nab bash -c "nohup /opt/spark/bin/spark-submit --driver-memory 512m --conf spark.jars.ivy=/tmp/.ivy --packages org.apache.spark:spark-sql-kafka-0-10_2.12:3.5.1 /opt/app/streaming.py > /tmp/spark_nab.log 2>&1 < /dev/null &"
+
+# OU Streaming SMD
+docker exec -d spark-nab bash -c "nohup /opt/spark/bin/spark-submit --driver-memory 512m --conf spark.jars.ivy=/tmp/.ivy --packages org.apache.spark:spark-sql-kafka-0-10_2.12:3.5.1 /opt/app/streaming_smd.py > /tmp/spark_smd.log 2>&1 < /dev/null &"
+```
+
+**Étape C — Suivre les logs Spark Streaming :**
+```powershell
+docker exec spark-nab tail -f /tmp/spark_nab.log
+# ou pour SMD :
+docker exec spark-nab tail -f /tmp/spark_smd.log
+```
+
+**Étape D — Rejouer un flux temps réel dans Kafka (dans un autre terminal) :**
+```powershell
+# Flux NAB (séries réservées au streaming)
+.\.venv\Scripts\python.exe simulateur\producteur.py --mode stream --delay 0.05 --limit 600
+
+# Flux SMD (données test annotées)
+.\.venv\Scripts\python.exe simulateur\producteur_smd.py --mode test --machines machine-1-1 --delay 0.05 --limit 600
+```
+
+**Étape E — Vérifier et arrêter Spark Streaming :**
+```powershell
+docker exec spark-nab ps -ef
+docker exec spark-nab pkill -f streaming.py
+docker exec spark-nab pkill -f streaming_smd.py
+```
+
+---
+
+## Fonctionnement dans Streamlit & Guide d'utilisation du Dashboard (`PulseOps`)
+
+L'interface `app_streamlit.py` (appuyée sur `dashboard_backend.py` et `.streamlit/config.toml`) automatise l'ensemble des commandes ci-dessus sans avoir à manipuler le terminal.
+
+### Comment Streamlit orchestre le système
+- **Lecture HBase REST (`scan_hbase_table`)** : interroge `http://localhost:8086` et regroupe les cellules par `rowkey` pour reconstruire des lignes complètes (indispensable pour les 39 colonnes SMD).
+- **Automatisation Batch** : exécute `docker exec ... export*.py`, prépare `smd_eval.csv` si SMD est actif, puis lance `spark-submit --driver-memory 512m train*.py` en affichant les logs en direct.
+- **Automatisation Streaming** : démarre/arrête `streaming.py` ou `streaming_smd.py` dans `spark-nab` via `docker exec -d`, lance `producteur*.py` en sous-processus Python, et lit `/tmp/spark_*.log`.
+- **Actualisation Live à 5 secondes** : la page **Live Monitoring** utilise `@st.fragment(run_every=5)` pour relire HBase toutes les 5 secondes sans recharger toute l'application.
+
+### Lancement et utilisation pas à pas
+
+1. **Démarrer le dashboard :**
+   ```powershell
+   .\.venv\Scripts\python.exe -m streamlit run app_streamlit.py
+   ```
+   Ouvrir <http://localhost:8501>.
+
+2. **Barre latérale permanente (contrôle global) :**
+   - **ESPACE DE TRAVAIL** : navigation entre les 5 pages.
+   - **DATASET ACTIF** : bascule instantanée entre **`NAB`** et **`SMD`**.
+   - **SANTÉ TEMPS RÉEL** : statut live de `HBase REST`, `Spark Streaming`, `Producteur Kafka` et du `Modèle Batch`.
+   - **Case `Confirmer prédictions réelles Spark`** : sécurité empêchant d'afficher d'anciens bouchons `predictions_test*.py` comme des résultats du modèle. **À cocher** après avoir vidé les prédictions et démarré le vrai Spark Streaming.
+
+3. **Les 5 pages du dashboard :**
+   - **`Overview`** : vue synthétique AIOps — bannière de statut, KPIs de référence, cartes pédagogiques comparant **NAB** et **SMD**, graphique multi-entités HBase, donut Normal/Anormal et table des anomalies récentes.
+   - **`Datasets Explorer`** : exploration locale détaillée — catalogue et courbes **NAB** avec fenêtres d'anomalies ; catalogue **SMD** (28 machines), sélection multi-métriques (`m0..m37`), **matrice de corrélation 38×38** et **heatmap temporelle Z-score**.
+   - **`Live Monitoring`** : sélection de la série/machine et des métriques, slider de zoom temporel, bouton **`Actualisation auto (5s)`**, double graphique synchronisé (**Signal + anomalies réelles `●` + alertes Spark `◇`** en haut, **Score d'anomalie vs Seuil** en bas) et journal des 30 dernières lignes HBase.
+   - **`Anomaly Detection`** :
+     - *1. Modèles Batch Spark ML* : podium du modèle retenu (`config.json`), barres comparatives et **Radar chart** (`Precision`, `Recall`, `F1`, `ROC-AUC`).
+     - *2. Évaluation Streaming en direct* : `Precision`, `Recall`, `F1`, `Accuracy`, `FP`/`FN`, **Matrice de confusion**, répartition `TN/FP/FN/TP` et courbe signal/alertes.
+   - **`Pipeline & Infrastructure`** : état des 7 conteneurs Docker, **diagramme Sankey** interactif des flux, topics Kafka, tables HBase, pilotage complet (**`⚡ Tout Automatiser (Spark + Flux)`**, Démarrer/Arrêter Spark, Lancer/Arrêter flux, **`🧹 Vider nab_predictions / smd_predictions`**), bouton **`🚀 Lancer le Pipeline Batch Complet`**, journaux Spark et accès rapides (`Kafka UI :8085`, `HBase Master :16010`, `Zeppelin :8888`).

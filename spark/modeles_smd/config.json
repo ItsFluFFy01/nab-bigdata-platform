@@ -1,0 +1,9 @@
+{
+  "modele": "isolation_forest",
+  "seuil": 0.7715466923882139,
+  "train_rows": 25000,
+  "machines": [
+    "machine-1-1",
+    "machine-1-2"
+  ]
+}
